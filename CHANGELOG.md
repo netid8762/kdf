@@ -9,7 +9,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
-## [0.5.0-beta.1] — 2026-11-28
+### Fixed
+
+#### QTUM and QRC20
+
+- **A QRC20 token whose QTUM servers failed their first check is checked again without being asked, and the refusal
+  says how each server failed.** A QRC20 token can be swapped once two of its Electrum servers have served the
+  contract-event history (`blockchain.contract.event.get_history`). The check ran only at activation and when an
+  order or a swap was refused, so after one failed check at activation the first `setprice` was refused however
+  much later it came, although its text said that the check repeats within a minute. While the token is active
+  and still short of two such servers, the check now repeats by itself: about a minute after a failed check of a
+  server, and about an hour after one in which the server answered every request with an error. The refusal text
+  and the log line now show, after each failed server, how its last check failed: answered every request with an
+  error, answered with an error, no answer in time, connection failed, or an answer that could not be read. The
+  rule itself is unchanged: two servers on distinct hosts, or the trusted one. Detail: PR #564; CRD ch.38 (status
+  note of 2026-11-29 at the end of 38.6.4).
+
+## [0.5.0-beta.1] — 2026-11-29
 
 ### Highlights
 
@@ -1503,6 +1519,15 @@ the previous version used. The safe way:
   the legacy `get_trade_fee` and `trade_preimage` with that coin on the receiving side (`InternalError`), both
   with the text "the coin has no swap contract: it cannot trade". EVM coins are unchanged. Detail: PRs #469,
   #506; CRD ch.21 §21.11 (D7).
+- **A TRON platform activates without a swap contract, and the trade-figure methods say that a TRON coin is
+  wallet only.** A TRX entry of the coins file that does not say `"wallet_only": true` was refused by
+  `enable_eth_with_tokens` and `task::enable_eth` unless the request named a `swap_contract_address`, although
+  the legacy `enable` activated the same coin without one. While TRON swaps are off, these two methods no longer
+  require a swap contract for a TRON platform, and one that the request gives is accepted and ignored. For a TRX
+  or TRC20 coin, `trade_preimage`, `max_maker_vol`, `max_taker_vol` and the legacy `get_trade_fee` now answer
+  "Coin TRX is wallet only" instead of an internal error such as "the coin has no swap contract: it cannot
+  trade". EVM coins are unchanged: an EVM coin that can trade still needs `swap_contract_address`. Detail:
+  PR #562; CRD ch.21 R21.B3 and R21.10B.9 (status notes of 2026-11-29).
 
 #### Swap and order records
 
