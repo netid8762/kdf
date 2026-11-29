@@ -9,6 +9,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+## [0.5.0-beta.1] — 2026-11-28
+
+### Highlights
+
+The most important changes of this release in short.
+
+- **Before a refund or a claim, a swap now needs chain reads that two nodes of the coin agree on, or a node
+  you trust, and a swap starts only when that is possible.** PRs #508, #522, #536, #547.
+- **Swaps are safer: a refund or a claim waits for a clear answer from the chain, and swap and order records
+  survive a crash.** PRs #480, #488, #490, #523.
+- **TRON and Solana are back as wallet-only coins; they cannot be traded yet.** PRs #451, #475.
+- **ZEC can be sent again.** PRs #404, #431.
+- **Tendermint coins gain a transaction history, watch-only activation and WalletConnect signing.** PRs #363,
+  #382, #393.
+- **Most RPC methods that had only the older request form also accept `mmrpc: "2.0"`.** PRs #359, #372, #379,
+  #387.
+- **Read the breaking changes below before you upgrade.** Among them, the shielded wallet database is migrated
+  irreversibly, and ARRR has a new fixed fee and a higher minimum trade.
+
 ### Breaking changes and upgrade notes
 
 Read this before you upgrade. It lists every change in this release that an older version can no longer read
@@ -235,6 +254,14 @@ or undo, and every change that needs a step from you.
     back.
   - Detail: PR #544; CRD ch.39 R39.6.5f (status note of 2026-11-26); the item under "Changed" / "Shielded coins".
 
+- **The `version` answer is no longer the bare commit hash.** The node reports `R<version>-<short commit hash>`,
+  for example `R0.5.0-beta.1-6ea8598`.
+  - *What changes:* the `version` RPC, the version recorded in swap data and the other places where the node names
+    its version carry the new form.
+  - *What to do:* a script or tool that reads the commit hash from the `version` answer takes the part after the
+    last `-`. See the item under "Changed" / "Start-up and configuration".
+  - Detail: PR #555; CRD ch.45 R45.6.7, status note of 2026-11-28.
+
 #### Coins that are no longer visible after an upgrade
 
 **If coins or Lightning channels you held are no longer visible after an upgrade, follow these steps
@@ -251,6 +278,10 @@ the previous version used. The safe way:
 
 #### Start-up and configuration
 
+- **A quickstart for operators.** A new guide takes a clean Linux host to a running node: download and check of
+  the release binary, a minimal `MM2.json`, the settings new in this release with their defaults, the start and the
+  version answer, activating a UTXO and an EVM coin under the two-node rule, placing and cancelling an order, where
+  logs and data are kept, and upgrading. See [`docs/OPERATOR_QUICKSTART.md`](docs/OPERATOR_QUICKSTART.md).
 - **The node checks the computer's clock against time servers.** At start, and again every hour
   and after the computer slept or its clock was set, the node asks NTP time servers for the time
   and takes the median of their answers. Swaps rely on the clock for their lock times and
@@ -712,6 +743,21 @@ the previous version used. The safe way:
 
 ### Changed
 
+#### Start-up and configuration
+
+- **The documentation names `netid8762/coins` as the source of the coins file and the seed node list.** The README
+  and the operator quickstart point to [github.com/netid8762/coins](https://github.com/netid8762/coins) for the
+  `coins` file and for `seed-nodes.json`, the seed nodes of netid 8762; before, the README named
+  `KomodoPlatform/coins`. Nothing changes in the node: it has no built-in coins file or seed nodes and reads the
+  `coins` file and the `seednodes` list you give it.
+- **The node reports its version as `R<version>-<short commit hash>`, for example
+  `R0.5.0-beta.1-6ea8598`.** The `version` RPC, the version recorded in swap data and the other places where the
+  node names its version carried the bare short commit hash before; `R` stands for KDF Reloaded, and the text
+  names no operating system. `--version` and the two start-up log lines show the same string, followed by the
+  build date. Release names and git tags keep the form `0.5.0-beta.1`. A script or tool that reads the commit
+  hash from the `version` answer needs to take the part after the last `-`. Detail: PR #555; CRD ch.45 R45.6.7,
+  status note of 2026-11-28.
+
 #### RPC interface
 
 - **Disabling a coin now ends its background work.** When `disable_coin` removes a coin (a coin, a token, a platform
@@ -972,7 +1018,8 @@ the previous version used. The safe way:
 
 #### Transport, TLS and dependencies
 
-- **The URL library moved to 2.5.9, which clears RUSTSEC-2026-0592.** The `url` crate moved from 2.5.8 to
+- **The URL library moved to 2.5.9, which clears RUSTSEC-2026-0592.** (also in 0.4.2-beta.1)
+  The `url` crate moved from 2.5.8 to
   2.5.9, and `form_urlencoded`, which the new version requires, from 1.2.2 to 1.2.3. KDF Reloaded's own code
   does not call the affected function. The dependency policy needs no exception for this advisory. Detail:
   PR #492.
@@ -1037,6 +1084,11 @@ the previous version used. The safe way:
   - Detail: PR #549; CRD ch.52 R18 status note of 2026-11-27, ch.51 §51.6G R100.
 
 #### Legacy swaps and orders
+
+- **The confirmation wait of an EVM coin now asks two nodes in legacy swaps too.** On a coin under the
+  two-node rule it is agreed like the UTXO confirmation wait. The change is described with the version-two chain
+  reads, in the item "The chain reads of a v2 swap on UTXO and EVM coins ask two nodes" under "Swap protocol v2".
+  - Detail: PR #549; CRD ch.51 §51.6G R100.
 
 - **A swap starts only when its chain reads can be agreed right now.** Before a swap starts, the node checks that
   both coins can give the reads the two-node rule needs (see the breaking change "A new swap needs two nodes of the
@@ -1421,6 +1473,15 @@ the previous version used. The safe way:
   when it is placed on the current connection. This applies to the address and token balance subscriptions of
   UTXO coins, QTUM and QRC20 tokens on Electrum. Detail: PR #520; CRD ch.38 status note of 2026-11-23 after
   D38.6.4Q.1.
+- **A QRC20 token is no longer held back from swaps by one failed check of a QTUM server.** A QRC20 token can be
+  swapped once two of its Electrum servers have served the contract-event history
+  (`blockchain.contract.event.get_history`). The node checks each server in the background, and one failed request
+  used to mark the server failed until the next check a minute later. A check now makes up to three requests of 5
+  seconds each (the `swap_evidence_probe_attempts` and `swap_evidence_probe_timeout_s` settings) before it marks the
+  server failed. A server that answers every request with an error is asked again after an hour, not every minute.
+  The log line that lists the servers is written when the lists change, not after every check. The rule itself is
+  unchanged: two servers on distinct hosts, or the trusted one. Detail: PR #561; CRD ch.38 (status note of
+  2026-11-28 at the end of 38.6.4).
 
 #### TRON coins
 
@@ -1465,6 +1526,12 @@ the previous version used. The safe way:
   replaced in one step, so a reader does not see it empty (on a file system without hard links a new lock file is
   empty for a moment), and its content keeps the form GLEEC KDF reads. Detail: PR #480; CRD ch.51 R5 and ch.44
   §44.9A (status updates).
+- **The swap report shared with the network no longer names the nodes your coins were read from.** At the end of a
+  legacy swap the node shares a report of the swap with the network. An error text in that report could name a node
+  the coin was read from. Each such name is now replaced by `<node>` in the shared report and in the node's
+  statistics copy of it; the coin and the kind of the failure stay in the text. Your own saved swap record, the log
+  and `my_swap_status` are unchanged and still name the node. Detail: PR #560; CRD ch.51 R50A (status note of
+  2026-11-28).
 
 #### Legacy swaps
 
@@ -1489,7 +1556,18 @@ the previous version used. The safe way:
 - **A swap resumed at its payment step repeats a check for an earlier payment that cannot decide.** A swap that a
   restart resumes right before its payment repeats the check within a bound, and then waits without sending until
   the payment is found or the refund deadline passes. A payment it finds is taken over and the swap continues. A
-  swap that was not resumed at this step checks once, as before. Detail: PR #489; CRD ch.39 §39.11.5A.
+  swap that was not resumed at this step checks once, as before, except for an answer marked as undetermined (next
+  item). Detail: PR #489; CRD ch.39 §39.11.5A.
+- **An ETH or ERC20 swap no longer gives up its payment while the payment may be on chain.** When the check for an
+  earlier payment cannot decide, the payment step no longer stops at once, also in a swap that was not resumed at
+  this step: it repeats the check within a bound, and then waits without sending until the payment is found or the
+  refund deadline passes. Under the rule that two nodes must agree, "not sent" needs two agreeing nodes or the
+  trusted node. When sending the payment ends with an error after the transaction was signed, the swap sends nothing
+  again and asks the chain whether the payment exists. A payment it finds is taken over, so the swap continues and
+  can refund it like any other; the step stops only when the chain shows twice in a row that the transaction failed
+  or that another transaction took its place, or at the refund deadline, with a text that names
+  `recover_funds_of_swap`. The check of another coin family whose two servers do not agree is repeated in the same
+  way. Detail: PR #558; CRD ch.51 R17, R29.
 - **The refund of an SLP, QRC20, ETH or ERC20 swap payment waits for the chain's time.** The node asks whether a
   payment can be refunded from the chain: an SLP token by the median time past of BCH, a QRC20 token by that of
   QTUM, and an ETH or ERC20 coin by the timestamp of the latest block, once the node's own clock is past the lock
@@ -1519,7 +1597,8 @@ the previous version used. The safe way:
 #### Shielded coins
 
 - **ARRR can spend the notes on the wallet's change address, and the balance it shows can be
-  spent.** In Light mode, ARRR notes on the wallet's change address (the internal address of the
+  spent.** (also in 0.4.2-beta.1)
+  In Light mode, ARRR notes on the wallet's change address (the internal address of the
   same seed), such as the change that a Pirate wallet on the same seed makes, are now spent like any
   other note: a withdrawal, a withdrawal to a `pirate1` address and a swap payment can use them. A
   shielded spend signs each note with the key of the ZIP-32 scope the note belongs to. `my_balance`
@@ -1534,6 +1613,12 @@ the previous version used. The safe way:
 - **A failed set-up of the encrypted peer-to-peer transport is reported as an error.** When the node cannot
   prepare the encryption of its peer connections at start-up, it stops with a start-up error that names the
   cause. Detail: PR #552.
+- **Fewer warnings for peers that stay unreachable.** A failed outgoing connection to the same address is a
+  warning at its first failure, then 1 hour, 6 hours and 24 hours later, and then once a day while it keeps
+  failing. The failures in between are logged at debug. Before, it was a warning once per address per hour. A
+  later warning ends with the number of failures logged at debug in between. When a connection to the peer is
+  established, the next failure is a warning at once and the times start again. Only the log changes: dialing and
+  retries work as before. Detail: PR #557.
 
 ### Tests
 
@@ -1647,6 +1732,8 @@ the previous version used. The safe way:
 
 ### Plans touched
 
+- [`crate-versioning`](docs/plans/crate-versioning.md) — note of 2026-11-28: the `version` RPC and swap records
+  now carry `R<version>-<short commit hash>`, in PR #555.
 - [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md) — new, planning: swap protocol v2
   follows the agreement of chain reads (R100) in 0.5.0, with the recovery and the funding-refund rules decided on
   2026-11-23, PR #528.
@@ -1740,6 +1827,8 @@ the previous version used. The safe way:
 
 ### Known limitations (additions since 0.4.0-beta.1)
 
+- **New version-two swaps cannot be started.** The node resumes a version-two swap that an earlier run saved;
+  it does not start a new one. Detail: CRD ch.52; [`swap-v2-chain-read-agreement`](docs/plans/swap-v2-chain-read-agreement.md).
 - **QRC20 transaction history needs Electrum servers that answer the contract-event methods.** As of 2026-11-22, the
   QTUM servers of the published coins file answer them with an error. With only those servers, a QRC20 token's
   history stops with error code -2 after three passes in a row in which every listed server answered with an error.
@@ -1781,7 +1870,8 @@ the previous version used. The safe way:
   Siacoin is the only coin that does, so no swap hands its data to a watcher, as the 0.4.0-beta.1 item "The swap
   watcher does not work yet" says. Keep your node running until your swaps have finished. Detail: CRD ch.09 R17,
   ch.20 D7.
-- **KDF Reloaded neither shows nor spends ARRR funds held in the Ironwood pool.** The Ironwood pool
+- **KDF Reloaded neither shows nor spends ARRR funds held in the Ironwood pool.** (also in 0.4.2-beta.1)
+  The Ironwood pool
   is Pirate Chain's newer shielded pool. Funds there, for example funds a Pirate wallet on the same
   seed keeps in it, stay safe and can be spent from that Pirate wallet; the balance KDF Reloaded
   shows covers the Sapling part only. A coin in native mode is still refused at activation.
@@ -5603,7 +5693,11 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.3.0-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...HEAD
+[0.5.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.2-beta.1...v0.5.0-beta.1
+[0.4.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.1-beta.1...v0.4.2-beta.1
+[0.4.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.0-beta.1...v0.4.1-beta.1
+[0.4.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.3.0-beta.1...v0.4.0-beta.1
 [0.3.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/ddb87a4849f91400b1b4aa120090f1acb12aa7bf...v0.3.0-beta.1
 [0.3.0-alpha.3]: https://github.com/kdf-reloaded/kdf/compare/49a46bc54fc16761796ed0bad53a472b8183ed9b...ddb87a4849f91400b1b4aa120090f1acb12aa7bf
 [0.3.0-alpha.2]: https://github.com/kdf-reloaded/kdf/compare/7a18f94b2f5de1ff7ba2ae69c4b445132d305a3f...49a46bc54fc16761796ed0bad53a472b8183ed9b
