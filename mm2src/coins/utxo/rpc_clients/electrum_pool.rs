@@ -15,7 +15,7 @@
 //! Every duration is held in [`ElectrumPoolTimings`]; production uses [`ElectrumPoolTimings::default`],
 //! tests build the pool with millisecond values.
 
-use super::electrum_chain_view::{base_of, split_header_list, ChainView, TipPlan};
+use super::electrum_chain_view::{base_of, ChainView, TipPlan};
 use super::electrum_measure::{agreed_tip, block_interval_from_conf, common_height, eligible_servers,
                               first_reports_above, header_differences, is_beyond_tolerance, is_far_ahead, is_slow,
                               lag, lead, near_sessions, next_round_at, note_first_reports, out_of_date_states,
@@ -61,6 +61,10 @@ pub struct ElectrumPoolTimings {
     pub suspension_base: Duration,
     /// The longest suspension of a server (R38.6.4d item 1).
     pub suspension_cap: Duration,
+    /// The first hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3).
+    pub resource_hold_base: Duration,
+    /// The longest hold of a server that refused a request for its resource limit.
+    pub resource_hold_cap: Duration,
     /// The default overall budget *B* of a call (R38.6.4j item 1).
     pub call_budget: Duration,
     /// The part of *B* no round may use up (R38.6.4j item 2).
@@ -75,6 +79,9 @@ pub struct ElectrumPoolTimings {
     /// How long the build waits, after its first connection, for the other servers' heights and the comparisons
     /// before it judges whether the servers agree about the chain (R38.6.4o item 12, D38.6.4o.10).
     pub activation_window: Duration,
+    /// How long, counted from the first judgment of the activation, a server that is only far ahead may stay far
+    /// ahead before the activation fails (R38.6.4o item 12, status note of 2026-12-02).
+    pub activation_recheck: Duration,
     /// The least time between two comparisons of the same two servers (R38.6.4o item 12).
     pub compare_limit: Duration,
     /// The floor of the confirmation period: after activation a disagreement about the chain must last this long, or
@@ -97,6 +104,32 @@ pub struct ElectrumPoolTimings {
     pub out_of_date_warn_delay: Duration,
 }
 
+/// The first hold of a server that refused a request for its resource limit.
+pub(crate) const RESOURCE_HOLD_BASE: Duration = Duration::from_secs(300);
+
+/// The longest hold of a server that refused a request for its resource limit.
+pub(crate) const RESOURCE_HOLD_CAP: Duration = Duration::from_secs(3600);
+
+/// The least time between two WARN lines about the same server answering `server.version` with "server busy", in
+/// seconds.
+const BUSY_WARN_GAP_SECS: f64 = 300.;
+
+/// The JSON-RPC error code of a server that refuses a request because the resource limit of the client's address
+/// group is used up; the server closes the session after it.
+const RESOURCE_REFUSAL_CODE: i64 = -101;
+
+/// The JSON-RPC error code of a server that gives up one request that timed out on its side; the session stays open.
+const SERVER_BUSY_CODE: i64 = -102;
+
+/// The JSON-RPC error code of a server that rejects the protocol versions offered.
+const VERSION_REJECTED_CODE: i64 = 1;
+
+/// The failure reason of a server that refused a request for its resource limit.
+const RESOURCE_LIMIT_REASON: &str = "refused for its resource limit";
+
+/// The failure reason of a server that answered a request "server busy".
+const SERVER_BUSY_REASON: &str = "answered server busy";
+
 /// The default of [`ElectrumPoolTimings::out_of_date_warn_delay`], in seconds.
 const OUT_OF_DATE_WARN_DELAY_SECS: f64 = 5.0;
 
@@ -111,12 +144,15 @@ impl Default for ElectrumPoolTimings {
             short_repass: Duration::from_secs(1),
             suspension_base: SUSPENSION_BASE,
             suspension_cap: SUSPENSION_CAP,
+            resource_hold_base: RESOURCE_HOLD_BASE,
+            resource_hold_cap: RESOURCE_HOLD_CAP,
             call_budget: Duration::from_secs(60),
             budget_reserve: Duration::from_secs(5),
             round_floor: Duration::from_secs(5),
             remeasure_limit: Duration::from_secs(5 * 60),
             remeasure_cap: Duration::from_secs(60 * 60),
             activation_window: Duration::from_secs(5),
+            activation_recheck: Duration::from_secs(30),
             compare_limit: Duration::from_secs(5 * 60),
             confirm_floor: Duration::from_secs(60),
             poor_demotion: Duration::from_secs(15 * 60),
@@ -500,6 +536,8 @@ pub(crate) enum ProbeFailure {
     ConnectionFailed,
     /// The answer could not be read, or the request could not be made.
     Unreadable,
+    /// The server refused the try for its resource limit, or is on hold after such a refusal.
+    ResourceLimit,
 }
 
 impl ProbeFailure {
@@ -511,6 +549,7 @@ impl ProbeFailure {
             ProbeFailure::NoAnswerInTime => "no answer in time",
             ProbeFailure::ConnectionFailed => "connection failed",
             ProbeFailure::Unreadable => "answer could not be read",
+            ProbeFailure::ResourceLimit => RESOURCE_LIMIT_REASON,
         }
     }
 }
@@ -532,12 +571,54 @@ pub(crate) enum ProbeEnd {
 /// The failed servers come with the kind of the failure of their last try.
 pub(crate) type ContractHistoryLists = (Vec<String>, Vec<(String, ProbeFailure)>, Vec<String>);
 
-/// The failure of a server that answered `request` with a JSON-RPC error, when that answer moves the request on
-/// (D38.6.4Q.2 status note): `request` is a single request of [`ERROR_FAILOVER_METHODS`], `response` is an error
-/// answer, and the error is not exactly `{"code": 1, "message": "history too large"}`, which is final (item 2).
+/// The code of a JSON-RPC error value: the integer `code` of an object, `None` for every other value.
+fn error_code(error: &Json) -> Option<i64> { error.as_object()?.get("code")?.as_i64() }
+
+/// Whether `error` is a resource refusal: an error object whose `code` is exactly -101.
+pub(crate) fn is_resource_refusal(error: &Json) -> bool { error_code(error) == Some(RESOURCE_REFUSAL_CODE) }
+
+/// Whether `error` is a busy answer: an error object whose `code` is exactly -102.
+fn is_busy_answer(error: &Json) -> bool { error_code(error) == Some(SERVER_BUSY_CODE) }
+
+/// Whether any answer in `response` (every element of a batch answer) has an error that `test` accepts.
+fn any_error(response: &JsonRpcResponseEnum, test: fn(&Json) -> bool) -> bool {
+    match response {
+        JsonRpcResponseEnum::Single(single) => test(&single.error),
+        JsonRpcResponseEnum::Batch(batch) => batch.iter().any(|single| test(&single.error)),
+    }
+}
+
+/// How a server's answer moves a request on to the next server (CRD ch.38 R38.6.4f item 1).
+struct MovesOn {
+    /// The failure reason of the server in the error of the request.
+    failure: String,
+    /// Whether the server counts as having answered with an error answer (the contract reads), as opposed to a
+    /// server that could not serve the request.
+    error_answer: bool,
+}
+
+/// The failure of a server that answered `request` with a JSON-RPC error, when that answer moves the request on:
+/// - a resource refusal (code -101) in any answer, for every request, single or batch (R38.6.4f item 1);
+/// - a busy answer (code -102) in any answer, when `request` is read-only (a broadcast that timed out on the server may
+///   have gone through, so for any other request the answer stays the answer);
+/// - for a single request of [`ERROR_FAILOVER_METHODS`], any error answer but exactly
+///   `{"code": 1, "message": "history too large"}`, which is final (D38.6.4Q.2 status note, items 1 and 2).
+///
 /// `None` for everything else: a result, an answer that cannot be read (the pool does not judge shapes), and every
-/// other method, whose error answer ends the request as before (R38.6.4f item 1).
-fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponseEnum) -> Option<String> {
+/// other request, whose error answer ends the request as before (R38.6.4f item 1).
+fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponseEnum) -> Option<MovesOn> {
+    if any_error(response, is_resource_refusal) {
+        return Some(MovesOn {
+            failure: RESOURCE_LIMIT_REASON.to_owned(),
+            error_answer: false,
+        });
+    }
+    if is_read_only(request) && any_error(response, is_busy_answer) {
+        return Some(MovesOn {
+            failure: SERVER_BUSY_REASON.to_owned(),
+            error_answer: false,
+        });
+    }
     let (JsonRpcRequestEnum::Single(request), JsonRpcResponseEnum::Single(response)) = (request, response) else {
         return None;
     };
@@ -547,7 +628,10 @@ fn error_answer_failure(request: &JsonRpcRequestEnum, response: &JsonRpcResponse
     {
         return None;
     }
-    Some(format!("the server answered with an error: {}", response.error))
+    Some(MovesOn {
+        failure: format!("the server answered with an error: {}", response.error),
+        error_answer: true,
+    })
 }
 
 /// The Electrum method of an unspent-list request (R38.6.4a item 1 and its amendment of 2026-11-15).
@@ -667,6 +751,51 @@ enum EstablishError {
     Removed(String),
     /// The server is suspended and tried again later.
     Recoverable(String),
+    /// The server is on hold after a resource-limit refusal: nothing was sent, and the attempt is no failure of the
+    /// server (it neither suspends nor removes it).
+    Held(String),
+}
+
+/// The hold of a server that refused a request for its resource limit (CRD ch.38 R38.6.4d item 3): while it runs, no
+/// connection to the server is made, by any path. The length is [`RESOURCE_HOLD_BASE`], doubled by every further
+/// refusal up to [`RESOURCE_HOLD_CAP`]; a request served while no hold runs brings it back to the base (establishing a
+/// connection does not, nor does an answer that arrives during a hold). Like
+/// [`Suspension`] it is a pure function of the times it was given.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct ResourceHold {
+    /// The refusals that started a hold since the server last served a request while no hold ran.
+    refusals: u32,
+    /// The time (seconds since the epoch) the hold lapses.
+    until: f64,
+}
+
+impl ResourceHold {
+    /// A refusal at `now`. Starts a hold and returns its length in seconds; `None` when a hold runs already (a refusal
+    /// of a request that was in flight when it began is part of that hold and does not lengthen it).
+    pub(crate) fn on_refusal(&mut self, now: f64, base: Duration, cap: Duration) -> Option<f64> {
+        if self.left(now).is_some() {
+            return None;
+        }
+        let secs = (base.as_secs_f64() * 2f64.powi(self.refusals.min(60) as i32)).min(cap.as_secs_f64());
+        self.refusals = self.refusals.saturating_add(1);
+        self.until = now + secs;
+        Some(secs)
+    }
+
+    /// The server served a request at `now` over an established connection: the next hold is the base one again. An
+    /// answer that arrives while a hold runs belongs to a request sent before the refusal and changes nothing.
+    pub(crate) fn on_served(&mut self, now: f64) {
+        if self.left(now).is_none() {
+            self.refusals = 0;
+        }
+    }
+
+    /// The seconds the hold has left at `now`; `None` when no hold runs.
+    pub(crate) fn left(&self, now: f64) -> Option<f64> { (now < self.until).then(|| self.until - now) }
+
+    /// Ends the hold now, keeping the doubling (tests move a hold to its end without waiting).
+    #[cfg(test)]
+    pub(crate) fn lapse(&mut self) { self.until = 0.; }
 }
 
 struct SlotState {
@@ -674,6 +803,10 @@ struct SlotState {
     maintained: bool,
     session: Option<Arc<Session>>,
     suspension: Suspension,
+    /// The hold after a resource refusal; it keeps every connection path from the server (see [`ResourceHold`]).
+    hold: ResourceHold,
+    /// When the last WARN line about a "server busy" answer to `server.version` was logged.
+    busy_warned_at: Option<f64>,
     /// What the measured order knows about the server (R38.6.4l); unused under `random` and `listed`.
     quality: ServerQuality,
     /// The activation probe has a header request in flight over the server's connection (R38.6.4l item 2). The
@@ -729,6 +862,8 @@ impl ServerSlot {
                 maintained: false,
                 session: None,
                 suspension: Suspension::default(),
+                hold: ResourceHold::default(),
+                busy_warned_at: None,
                 quality: ServerQuality::default(),
                 probing: false,
                 header_resolved: false,
@@ -751,6 +886,9 @@ impl ServerSlot {
     fn is_maintained(&self) -> bool { self.state().maintained }
 
     fn is_suspended(&self, now: f64) -> bool { self.state().suspension.is_suspended(now) }
+
+    /// The seconds the server's hold has left at `now`; `None` when it is not on hold.
+    fn hold_left(&self, now: f64) -> Option<f64> { self.state().hold.left(now) }
 
     /// The established connection, if the server has one that is still open.
     fn live_session(&self) -> Option<Arc<Session>> {
@@ -827,6 +965,15 @@ impl Failures {
     fn record(&mut self, addr: &str, error: String) {
         self.1.remove(addr);
         self.store(addr, error);
+    }
+
+    /// A server whose answer moved the request on (see [`error_answer_failure`]).
+    fn record_moved_on(&mut self, addr: &str, moves_on: MovesOn) {
+        if moves_on.error_answer {
+            self.record_error_answer(addr, moves_on.failure);
+        } else {
+            self.record(addr, moves_on.failure);
+        }
     }
 
     /// A server that answered with an error answer.
@@ -916,6 +1063,10 @@ pub struct ServerStateSnapshot {
     pub removed: bool,
     pub suspended_until: Option<f64>,
     pub suspension_level: u32,
+    /// Seconds the hold after a resource refusal has left; `None` when the server is not on hold.
+    pub hold_left: Option<f64>,
+    /// The refusals that started a hold since the server last served a request while no hold ran.
+    pub hold_refusals: u32,
     /// The smoothed latency of the maintained connection and the samples behind it (R38.6.4l item 2).
     pub smoothed_ms: Option<f64>,
     pub samples: u32,
@@ -1244,6 +1395,20 @@ impl PoolShared {
 
     pub(super) fn usable_count(&self) -> usize { self.usable_slots().len() }
 
+    /// Whether the server `addr` (as listed, or its label) is on hold after a resource refusal at this moment.
+    pub(super) fn is_on_hold(&self, addr: &str) -> bool {
+        self.slot_by_addr(addr)
+            .map_or(false, |slot| slot.hold_left(now_float()).is_some())
+    }
+
+    /// Ends the hold of the server `addr` without waiting for it (tests).
+    #[cfg(test)]
+    pub(super) fn lapse_hold_for_test(&self, addr: &str) {
+        if let Some(slot) = self.slot_by_addr(addr) {
+            slot.state().hold.lapse();
+        }
+    }
+
     /// The addresses of the servers not removed from the pool, in priority order.
     pub(super) fn usable_addrs(&self) -> Vec<String> {
         self.usable_slots().into_iter().map(|slot| slot.addr.clone()).collect()
@@ -1409,6 +1574,8 @@ impl PoolShared {
                     removed: state.removed.is_some(),
                     suspended_until: suspended.then_some(state.suspension.until()),
                     suspension_level: state.suspension.failures(),
+                    hold_left: state.hold.left(now),
+                    hold_refusals: state.hold.refusals,
                     smoothed_ms: state.quality.smoothed.value_ms(),
                     samples: state.quality.smoothed.samples(),
                     activation_ms: state.quality.activation_ms,
@@ -1425,7 +1592,16 @@ impl PoolShared {
     /// Establishes a connection to the server: resolves, connects, does the TLS handshake where
     /// configured and negotiates the protocol version, all within the server's establishment bound
     /// (R38.6.4e item 1). A connection whose negotiation did not succeed is never returned.
+    ///
+    /// The one place that opens a connection: a server on hold is not reached by any path. The attempt sends nothing,
+    /// does not lengthen the hold and does not count as a failed attempt for the suspension.
     async fn establish(self: &Arc<Self>, slot: &ServerSlot) -> Result<Arc<Session>, EstablishError> {
+        if let Some(left) = slot.hold_left(now_float()) {
+            return Err(EstablishError::Held(format!(
+                "the server is on hold after a resource-limit refusal, for another {:.0} s",
+                left.ceil()
+            )));
+        }
         let spec = slot
             .spec
             .as_ref()
@@ -1468,7 +1644,7 @@ impl PoolShared {
             // The session is closed again unless the negotiation succeeds, also when this future is dropped.
             let guard = CloseOnDrop(Some(session.clone()));
             if let Some(client_name) = &self.client_name {
-                self.negotiate_version(&session, client_name, slot.establish_timeout)
+                self.negotiate_version(slot, &session, client_name, slot.establish_timeout)
                     .await?;
             }
             guard.defuse();
@@ -1486,6 +1662,7 @@ impl PoolShared {
     /// `server.version` with the client's supported range (R38.6.4e item 1), over a connection being established.
     async fn negotiate_version(
         &self,
+        slot: &ServerSlot,
         session: &Session,
         client_name: &str,
         timeout: Duration,
@@ -1515,12 +1692,7 @@ impl PoolShared {
             },
         };
         if !single.error.is_null() {
-            return Err(EstablishError::Removed(format!(
-                "the server rejected the protocol versions offered ({}..{}): {}",
-                self.protocol_version.start(),
-                self.protocol_version.end(),
-                single.error
-            )));
+            return Err(self.version_error(slot, &single.error));
         }
         let version: ElectrumProtocolVersion = json::from_value(single.result).map_err(|e| {
             EstablishError::Recoverable(format!("the answer to server.version could not be read: {}", e))
@@ -1544,6 +1716,89 @@ impl PoolShared {
             session.addr()
         );
         Ok(())
+    }
+
+    /// What an error answer to `server.version` does to the server (CRD ch.38 R38.6.4e item 1, R38.6.4d item 3). Only
+    /// the code of the error object decides, never its text:
+    /// - code 1, the rejection of the protocol versions offered: the server is removed;
+    /// - code -101, a resource refusal: the server is put on hold, and the establishment fails as recoverable;
+    /// - code -102, a busy answer, and every other error value: a recoverable failure with the usual suspension.
+    fn version_error(&self, slot: &ServerSlot, error: &Json) -> EstablishError {
+        match error_code(error) {
+            Some(VERSION_REJECTED_CODE) => EstablishError::Removed(format!(
+                "the server rejected the protocol versions offered ({}..{}): {}",
+                self.protocol_version.start(),
+                self.protocol_version.end(),
+                error
+            )),
+            Some(RESOURCE_REFUSAL_CODE) => {
+                self.start_hold(slot);
+                EstablishError::Recoverable(RESOURCE_LIMIT_REASON.to_owned())
+            },
+            Some(SERVER_BUSY_CODE) => {
+                let now = now_float();
+                let warn_now = {
+                    let mut state = slot.state();
+                    let due = state.busy_warned_at.map_or(true, |at| now - at >= BUSY_WARN_GAP_SECS);
+                    if due {
+                        state.busy_warned_at = Some(now);
+                    }
+                    due
+                };
+                if warn_now {
+                    warn!(
+                        "{}: Electrum server {} is busy (it answered server.version with \"server busy\"); it is tried again later",
+                        self.ticker, slot.label
+                    );
+                }
+                EstablishError::Recoverable(SERVER_BUSY_REASON.to_owned())
+            },
+            _ => EstablishError::Recoverable(format!("the server answered server.version with an error: {error}")),
+        }
+    }
+
+    /// Puts `slot` on hold after a resource refusal, when it is not on hold already, and logs the start of the hold.
+    fn start_hold(&self, slot: &ServerSlot) {
+        let started = slot.state().hold.on_refusal(
+            now_float(),
+            self.timings.resource_hold_base,
+            self.timings.resource_hold_cap,
+        );
+        if let Some(secs) = started {
+            warn!(
+                "{}: Electrum server {} refused the request: its resource limit for this client address is used up (excessive resource usage); it is not asked for {:.0} s",
+                self.ticker, slot.label, secs
+            );
+        }
+    }
+
+    /// What `response`, an answer of `slot` over `session`, says about the server's resource limit: a resource
+    /// refusal in it (in any element of a batch answer) puts the server on hold and closes the session, which the
+    /// server closes too (CRD ch.38 R38.6.4d item 3). The server stays in the pool. Returns whether there was one. A
+    /// busy answer changes nothing here. An answer with neither (a result or an ordinary error answer in every
+    /// element) means the server served the request: when no hold runs, the doubling of its hold starts over. With
+    /// `stored` the session is the slot's own and its end is recorded; else the caller owns the session and releases
+    /// it.
+    fn note_resource_refusal(
+        &self,
+        slot: &ServerSlot,
+        session: &Session,
+        response: &JsonRpcResponseEnum,
+        stored: bool,
+    ) -> bool {
+        if !any_error(response, is_resource_refusal) {
+            if !any_error(response, is_busy_answer) {
+                slot.state().hold.on_served(now_float());
+            }
+            return false;
+        }
+        self.start_hold(slot);
+        if stored {
+            self.close_slot_session(slot, session);
+        } else {
+            session.close();
+        }
+        true
     }
 
     /// The connection of `slot`, established first if there is none (R38.6.4e item 1, R38.6.4g). The
@@ -1622,6 +1877,7 @@ impl PoolShared {
                 slot.state().removed = Some(reason.clone());
                 reason
             },
+            EstablishError::Held(text) => text,
             EstablishError::Recoverable(error) => {
                 let secs = slot.state().suspension.on_failure(
                     now_float(),
@@ -1822,7 +2078,10 @@ impl PoolShared {
     /// D38.6.4o.10). It waits, up to the activation window after the first connection, until every connected server
     /// has answered its header request and every comparison has ended, and judges on what arrived: a server that has
     /// not answered by then is not judged. With the tip checks off it does nothing. On disagreement it returns the
-    /// error of the activation, naming every server with a height.
+    /// error of the activation, naming every server with a height. A judgment that finds a server far ahead and no
+    /// divergence is followed by a re-check of at most the re-check bound (status note of 2026-12-02): the
+    /// activation fails at once on a divergence, goes on when the servers do not disagree, and fails at the bound
+    /// when a server is still far ahead then.
     pub(super) async fn judge_activation(self: &Arc<Self>) -> Result<(), String> {
         if !self.tip_checks {
             return Ok(());
@@ -1850,12 +2109,30 @@ impl PoolShared {
             }
             Timer::sleep(0.01).await;
         }
-        match self.disagreement_servers() {
-            Some(servers) => Err(self.disagreement_text(&servers, true)),
-            None => {
+        // The first judgment. Only a server far ahead starts the re-check.
+        if !(self.is_diverged() || self.is_far_ahead_now()) {
+            self.update_disagreement();
+            return Ok(());
+        }
+        let bound = now_float() + self.timings.activation_recheck.as_secs_f64();
+        loop {
+            let (far, diverged) = (self.is_far_ahead_now(), self.is_diverged());
+            if diverged || (far && secs_left(bound).is_zero()) {
+                let servers = self.live_servers_with_heights();
+                let stayed = (!diverged).then(|| self.timings.activation_recheck.as_secs());
+                return Err(self.disagreement_text_with(&servers, true, stayed));
+            }
+            if !far && (secs_left(bound).is_zero() || (self.settled() && self.due_comparisons(true).is_empty())) {
                 self.update_disagreement();
-                Ok(())
-            },
+                return Ok(());
+            }
+            // The comparisons that are due run as tasks of their own; their end is polled, not awaited, so that
+            // nothing waits past the bound.
+            let pairs = self.due_comparisons(true);
+            if !pairs.is_empty() {
+                drop(self.spawn_comparisons(pairs));
+            }
+            Timer::sleep(0.01).await;
         }
     }
 
@@ -1892,9 +2169,10 @@ impl PoolShared {
     }
 
     /// The comparisons that are due now (item 12): two servers more than *T* apart when exactly two heights are known;
-    /// at activation, the server at the agreed tip against each server within *T* of it; the pairs of item 7 whose
-    /// heights have come at least *T* above the height of the difference. A pair compared within the limit is left
-    /// out, unless one of its heights moved by more than *T* since.
+    /// at activation, the server at the agreed tip against each server within *T* of it, and, with three or more
+    /// heights, against each server more than *T* above it; the pairs of item 7 whose heights have come at least *T*
+    /// above the height of the difference. A pair compared within the limit is left out, unless one of its heights
+    /// moved by more than *T* since.
     fn due_comparisons(&self, activation: bool) -> Vec<(Arc<ServerSlot>, Arc<ServerSlot>, u64)> {
         let heights = self.live_heights();
         let tolerance = self.tolerance;
@@ -1914,7 +2192,11 @@ impl PoolShared {
         if let (true, Some(tip)) = (activation, agreed_tip(&plain)) {
             if let Some((top, top_height)) = heights.iter().find(|(_, height)| *height == tip) {
                 for (slot, height) in &heights {
-                    if slot.id != top.id && height.abs_diff(tip) <= tolerance {
+                    // A server far ahead of the tip is compared too, with three or more heights (status note of
+                    // 2026-12-02): at the common height, the tip minus *T*.
+                    let near = height.abs_diff(tip) <= tolerance;
+                    let far_ahead = heights.len() >= 3 && lead(tip, *height) > tolerance;
+                    if slot.id != top.id && (near || far_ahead) {
                         wanted.push((top.id, slot.id, common_height(*top_height, *height, tolerance), false));
                     }
                 }
@@ -2084,24 +2366,37 @@ impl PoolShared {
     /// The servers with a height, in rank order with their heights, when the coin's servers disagree about the chain:
     /// a server is far ahead of the agreed tip, or a comparison found different headers (item 12).
     fn disagreement_servers(&self) -> Option<Vec<(String, u64)>> {
+        (self.is_far_ahead_now() || self.is_diverged()).then(|| self.live_servers_with_heights())
+    }
+
+    /// The servers with an open connection that has a height, in rank order, with their labels and heights.
+    fn live_servers_with_heights(&self) -> Vec<(String, u64)> {
+        self.live_heights()
+            .iter()
+            .map(|(slot, height)| (slot.label.clone(), *height))
+            .collect()
+    }
+
+    /// Whether, with three or more heights, a server is far ahead of the agreed tip (item 12).
+    fn is_far_ahead_now(&self) -> bool {
         if !self.tip_checks {
-            return None;
+            return false;
+        }
+        let plain: Vec<u64> = self.live_heights().iter().map(|(_, height)| *height).collect();
+        is_far_ahead(&plain, self.tolerance)
+    }
+
+    /// Whether a comparison found different headers between two servers that are both connected (item 12).
+    fn is_diverged(&self) -> bool {
+        if !self.tip_checks {
+            return false;
         }
         let heights = self.live_heights();
-        let plain: Vec<u64> = heights.iter().map(|(_, height)| *height).collect();
-        let diverged = {
-            let state = self.disagreement.lock().unwrap_or_else(|p| p.into_inner());
-            state.comparisons.iter().any(|((a, b), known)| {
-                known.diverged
-                    && heights.iter().any(|(slot, _)| slot.id == *a)
-                    && heights.iter().any(|(slot, _)| slot.id == *b)
-            })
-        };
-        (is_far_ahead(&plain, self.tolerance) || diverged).then(|| {
-            heights
-                .iter()
-                .map(|(slot, height)| (slot.label.clone(), *height))
-                .collect()
+        let state = self.disagreement.lock().unwrap_or_else(|p| p.into_inner());
+        state.comparisons.iter().any(|((a, b), known)| {
+            known.diverged
+                && heights.iter().any(|(slot, _)| slot.id == *a)
+                && heights.iter().any(|(slot, _)| slot.id == *b)
         })
     }
 
@@ -2194,6 +2489,12 @@ impl PoolShared {
     /// The error text of item 12: `activation` gives the text of the failed activation, otherwise the text of the
     /// refusals and the ERROR line.
     fn disagreement_text(&self, servers: &[(String, u64)], activation: bool) -> String {
+        self.disagreement_text_with(servers, activation, None)
+    }
+
+    /// Like [`Self::disagreement_text`]; `stayed` is the re-check bound in whole seconds when a server stayed far ahead
+    /// for that long (status note of 2026-12-02).
+    fn disagreement_text_with(&self, servers: &[(String, u64)], activation: bool, stayed: Option<u64>) -> String {
         let list = servers
             .iter()
             .map(|(label, height)| format!("{label} at {height}"))
@@ -2203,9 +2504,15 @@ impl PoolShared {
         } else {
             "New orders, swaps and withdrawals are refused until they agree again; remove the servers that follow the other chain from the coin's list, or activate the coin again with servers that agree"
         };
+        let stayed = stayed.map_or(String::new(), |secs| {
+            format!(
+                "; a server stayed more than {} blocks ahead for {} s",
+                self.tolerance, secs
+            )
+        });
         format!(
-            "{}: the Electrum servers disagree about the chain ({}; tolerance {} blocks). {}",
-            self.ticker, list, self.tolerance, tail
+            "{}: the Electrum servers disagree about the chain ({}; tolerance {} blocks{}). {}",
+            self.ticker, list, self.tolerance, stayed, tail
         )
     }
 
@@ -2518,13 +2825,13 @@ impl PoolShared {
             };
             if behind > self.tolerance {
                 warn!(
-                    "{}: Electrum server {} is {} blocks behind the other servers (tip {})",
-                    self.ticker, slot.label, behind, tip
+                    "{}: Electrum server {} is at {}, {} blocks behind the other servers (their tip is {})",
+                    self.ticker, slot.label, m.height, behind, tip
                 );
             } else if ahead > self.tolerance {
                 warn!(
-                    "{}: Electrum server {} is {} blocks ahead of the other servers (tip {})",
-                    self.ticker, slot.label, ahead, tip
+                    "{}: Electrum server {} is at {}, {} blocks ahead of the other servers (their tip is {})",
+                    self.ticker, slot.label, m.height, ahead, tip
                 );
             }
         }
@@ -2589,6 +2896,10 @@ impl PoolShared {
             },
         };
         let latency_ms = (now_float() - started) * 1000.;
+        if self.note_resource_refusal(slot, session, &response, stored) {
+            slot.state().header_resolved = true;
+            return None;
+        }
         let answer = match response {
             JsonRpcResponseEnum::Single(single) if single.error.is_null() => {
                 single.result["height"].as_u64().map(|height| HeaderAnswer {
@@ -2813,25 +3124,47 @@ impl PoolShared {
         self.may_feed_chain_view(report.server, report.session_id, &states)
     }
 
-    /// `count` consecutive base headers from `from`, asked of the server at `addr` with one directed
-    /// `blockchain.block.headers` request (R38.6.4g). `None` when the request failed or was not answered within the
-    /// request bound, or the answer is not a list of `count` headers that splits at an even stride: nothing is
-    /// concluded from it.
+    /// The base headers of the heights `from .. from + count`, asked of the server at `addr` one by one: one
+    /// `blockchain.block.header` request for each height, all sent as one directed batch (R38.6.4g; a lone request
+    /// when `count` is 1). Each answer is matched to its height by the request id. The base header of a height is
+    /// the first 80 bytes of its answer. `None` when the batch failed or was not answered within the request bound,
+    /// the number of answers is not `count`, or an answer is an error, not a hex string, or shorter than a base
+    /// header: nothing is concluded from it.
     async fn directed_base_headers(self: &Arc<Self>, addr: &str, from: u64, count: u64) -> Option<Vec<Vec<u8>>> {
-        let request = JsonRpcRequestEnum::Single(JsonRpcRequest {
-            jsonrpc: "2.0".into(),
-            id: self.fresh_request_id(),
-            method: "blockchain.block.headers".into(),
-            params: vec![json::json!(from), json::json!(count)],
-        });
-        let Ok((_, JsonRpcResponseEnum::Single(single))) = self.route_directed(request, addr).await else {
-            return None;
-        };
-        if !single.error.is_null() || single.result["count"].as_u64() != Some(count) {
+        if count == 0 {
             return None;
         }
-        let bytes = hex::decode(single.result["hex"].as_str()?).ok()?;
-        split_header_list(&bytes, count)
+        let requests: Vec<JsonRpcRequest> = (from..from.checked_add(count)?)
+            .map(|height| JsonRpcRequest {
+                jsonrpc: "2.0".into(),
+                id: self.fresh_request_id(),
+                method: "blockchain.block.header".into(),
+                params: vec![json::json!(height)],
+            })
+            .collect();
+        let ids: Vec<String> = requests.iter().map(|request| request.id.clone()).collect();
+        let request = match requests.as_slice() {
+            [single] => JsonRpcRequestEnum::Single(single.clone()),
+            _ => JsonRpcRequestEnum::new_batch(requests),
+        };
+        let (_, response) = self.route_directed(request, addr).await.ok()?;
+        let answers: Vec<JsonRpcResponse> = match response {
+            JsonRpcResponseEnum::Single(single) => vec![single],
+            JsonRpcResponseEnum::Batch(batch) => batch.into_iter().collect(),
+        };
+        if answers.len() as u64 != count {
+            return None;
+        }
+        ids.iter()
+            .map(|id| {
+                let answer = answers.iter().find(|answer| answer.id == *id)?;
+                if !answer.error.is_null() {
+                    return None;
+                }
+                let header = hex::decode(answer.result.as_str()?).ok()?;
+                (header.len() >= BASE_HEADER_LEN).then(|| base_of(&header))
+            })
+            .collect()
     }
 
     /// The per-tip check of the chain view (item 2) for the tip of `report`.
@@ -3002,13 +3335,23 @@ impl PoolShared {
                 continue;
             }
             match state {
+                // The own height is the one the lag or lead was computed from: `lag = tip - height`,
+                // `lead = height - tip`.
                 Some(OutOfDate::Behind { lag, tip }) => warn!(
-                    "{}: Electrum server {} is {} blocks behind the other servers (tip {})",
-                    self.ticker, slot.label, lag, tip
+                    "{}: Electrum server {} is at {}, {} blocks behind the other servers (their tip is {})",
+                    self.ticker,
+                    slot.label,
+                    tip - lag,
+                    lag,
+                    tip
                 ),
                 Some(OutOfDate::Ahead { lead, tip }) => warn!(
-                    "{}: Electrum server {} is {} blocks ahead of the other servers (tip {})",
-                    self.ticker, slot.label, lead, tip
+                    "{}: Electrum server {} is at {}, {} blocks ahead of the other servers (their tip is {})",
+                    self.ticker,
+                    slot.label,
+                    tip + lead,
+                    lead,
+                    tip
                 ),
                 Some(OutOfDate::Stuck { height, reported_secs }) => warn!(
                     "{}: Electrum server {} has not reported block {}, which another server reported {} s ago",
@@ -3159,9 +3502,9 @@ impl PoolShared {
         }
     }
 
-    /// A re-measure round (R38.6.4l items 2 and 7): every server that is not maintained, not suspended and not
-    /// removed is connected and sent one header request, at most [`REMEASURE_IN_FLIGHT`] connection attempts at a
-    /// time (R38.6.4o item 8). The connections are released, but for the one that replaces the poor connection,
+    /// A re-measure round (R38.6.4l items 2 and 7): every server that is not maintained, not suspended, not on hold
+    /// and not removed is connected and sent one header request, at most [`REMEASURE_IN_FLIGHT`] connection attempts
+    /// at a time (R38.6.4o item 8). The connections are released, but for the one that replaces the poor connection,
     /// which joins the maintained set over the connection it was measured on.
     pub(super) async fn run_remeasure_round(self: &Arc<Self>) {
         let Some(mode) = self.measuring() else { return };
@@ -3178,7 +3521,7 @@ impl PoolShared {
         let candidates: Vec<Arc<ServerSlot>> = self
             .usable_slots()
             .into_iter()
-            .filter(|slot| !slot.is_maintained() && !slot.is_suspended(started))
+            .filter(|slot| !slot.is_maintained() && !slot.is_suspended(started) && slot.hold_left(started).is_none())
             .collect();
         let mut attempts = futures::stream::iter(candidates)
             .map(|slot| {
@@ -3343,10 +3686,11 @@ impl PoolShared {
             let now = now_float();
             let maintained: Vec<usize> = self.maintained_slots().iter().map(|slot| slot.rank()).collect();
             let need = self.floor().saturating_sub(maintained.len());
+            // A server on hold is not a candidate, also when the pass would stay short of the floor without it.
             let candidates: Vec<Arc<ServerSlot>> = self
                 .usable_slots()
                 .into_iter()
-                .filter(|slot| !slot.is_maintained() && !considered.contains(&slot.id))
+                .filter(|slot| !slot.is_maintained() && !considered.contains(&slot.id) && slot.hold_left(now).is_none())
                 .collect();
             let unsuspended: Vec<Arc<ServerSlot>> = candidates
                 .iter()
@@ -3569,6 +3913,10 @@ impl PoolShared {
         let started = now_float();
         match session.request(request, timeout).await {
             Ok(response) => {
+                // A resource refusal holds the server and closes the session; the answer still goes to the caller.
+                if self.note_resource_refusal(slot, session, &response, true) {
+                    return Ok(response);
+                }
                 self.record_sample(slot, session.id(), (now_float() - started) * 1000.);
                 slot.state().last_answer = Some(now_float());
                 if served_contract_event_history(request, &response) {
@@ -3750,8 +4098,8 @@ impl PoolShared {
                 // An error answer to one of the three contract reads moves the request on and closes nothing
                 // (D38.6.4Q.2 status note).
                 Ok(response) => match error_answer_failure(request, &response) {
-                    Some(failure) => {
-                        failures.record_error_answer(&slot.label, failure);
+                    Some(moves_on) => {
+                        failures.record_moved_on(&slot.label, moves_on);
                         error_answered.insert(slot.id);
                     },
                     None => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
@@ -3800,7 +4148,7 @@ impl PoolShared {
             };
             match result {
                 Ok(response) => match error_answer_failure(request, &response) {
-                    Some(failure) => failures.record_error_answer(&slot.label, failure),
+                    Some(moves_on) => failures.record_moved_on(&slot.label, moves_on),
                     None => return Some((JsonRpcRemoteAddr(slot.label.clone()), response)),
                 },
                 Err(e) => failures.record(&slot.label, e),
@@ -3827,6 +4175,9 @@ impl PoolShared {
         let mut answer = None;
         for (addr, result) in join_all(pings).await {
             match result {
+                Ok(response) if any_error(&response, is_resource_refusal) => {
+                    failures.record(&addr, RESOURCE_LIMIT_REASON.to_owned())
+                },
                 Ok(response) if answer.is_none() => answer = Some((JsonRpcRemoteAddr(addr), response)),
                 Ok(_) => (),
                 Err(e) => failures.record(&addr, e),

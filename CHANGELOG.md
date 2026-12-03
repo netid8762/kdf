@@ -9,6 +9,86 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 <!-- How to add an entry: put it under the matching ### group and #### area (add the area heading if it is missing), as a bold one-sentence summary in plain words, then the detail, ending with "Detail: PR #N; CRD ch.X RY". A change that an older version can no longer read or undo, or that needs a step from the user before or after upgrading, also gets an emphasized plain-words item under "### Breaking changes and upgrade notes" at the top of the section. -->
 <!-- The same PR updates every affected document: the CRD chapter, the plan body and its "Plans touched" row, RELOADED_VS_GLEEC.md, docs/GLEEC_COMPATIBILITY.md and "Known limitations" below; a plan's Status line is left to the maintainer. -->
 
+### Breaking changes and upgrade notes
+
+- **To change the nodes of a platform coin, remove the platform and its tokens first.** Nothing changes in this
+  release: this note states a rule of 0.5.0 that is easy to miss. Activating a platform again does not always apply
+  the `nodes` of the request, and the answer does not say so.
+  - *After the legacy `disable_coin` without `force_disable`:* a platform with active tokens is passive, not
+    removed, and the answer says `"passivized": true`. `enable_eth_with_tokens` and the other
+    platform-with-tokens methods then activate the same instance again and answer success. The request's nodes
+    are not applied: the platform and its tokens keep the nodes they had. The same holds for the request's signing
+    policy, swap-contract settings, required confirmations and `tx_history`.
+  - *After the `mmrpc: "2.0"` `disable_coin`:* the platform is removed and its tokens stay registered. The next
+    activation builds the platform with the request's nodes and keeps the registered tokens. A kept EVM token goes
+    on using the nodes of the removed platform.
+  - *What to do:* send the legacy `disable_coin` with `"force_disable": true`. A token activated by the legacy
+    `enable` is not removed with its platform: disable it by itself. Check that the answer says
+    `"passivized": false` and that `get_enabled_coins` lists neither the platform nor its tokens, then activate
+    the platform with the new nodes. The forced call is refused if the platform or one of its tokens has a running
+    swap or an order that is being matched.
+  - *Without `force_disable`:* disable every token first and the platform last. A platform that is already
+    passive is removed only by the forced call.
+  - Detail: PR #571; CRD ch.43 §43.1E and §43.1F (R43.1E.5, R43.1F.2, R43.1F.4).
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **An Electrum server that refuses a request because its resource limit is used up is no longer dropped until the
+  coin is enabled again.** Servers of the ElectrumX family answer `excessive resource usage` (error code -101) when
+  the resource limit they keep per client address is used up, also to the first request of a new connection. KDF
+  Reloaded took that answer for a rejected protocol version and removed the server from the coin's servers until the
+  coin was enabled again; for a QRC20 token the server also stopped counting as one of the two servers that swaps
+  need. Now only a real rejection of the protocol versions (error code 1) removes a server. After such a refusal the
+  server is left alone for 5 minutes, and for twice as long each time it refuses again, up to 1 hour; then it is used
+  again by itself. The request that was refused is answered by the next server. A `server busy` answer (error code
+  -102) to a read is passed on to the next server in the same way. The log names the cause: `Electrum server ...
+  refused the request: its resource limit for this client address is used up (excessive resource usage); it is not
+  asked for 300 s`. Nodes that reach such a server from one address, for example through a proxy, share its limit.
+  Nothing needs to be done. Detail: PR #570; CRD ch.38 (status note of 2026-11-30 after R38.6.4f).
+
+## [0.5.1-beta.1] — not released yet
+
+### Security
+
+- **The Noise handshake library of the P2P layer is updated.** `snow` moves from 0.9.6 to 0.9.7, the release that
+  fixes RUSTSEC-2026-0626. Nothing else in the dependency tree moves. Detail: PR #572.
+- **One new advisory is accepted until 0.6.0.** RUSTSEC-2026-0620 concerns a backend of `curve25519-dalek` that
+  the 4.1.3 release uses only when it is compiled with a nightly compiler; the builds of this project use a pinned
+  stable compiler. The fixed release is a major version that several dependencies do not accept yet. The entry
+  and its reason are in `deny.toml`. Detail: PR #572.
+
+### Fixed
+
+#### UTXO coins and Electrum
+
+- **Activating a coin no longer fails when one of its Electrum servers is a few blocks ahead of the others for a few
+  seconds.** Some chains produce several blocks within seconds (VRSC is one), and the servers of a coin announce
+  such a run a few seconds apart. An activation that fell into that gap failed with "the Electrum servers disagree
+  about the chain", although every server was on the same chain, and the next attempt succeeded. The node now
+  compares a header of the server that is ahead with the other servers. Different headers fail the activation at
+  once, as before. Otherwise the node waits for the other servers to follow, for at most 30 seconds, and the
+  activation fails only when the server is still that far ahead then; the error says so. An activation takes
+  longer only in that case. The tolerance in blocks and the checks after activation are unchanged. Detail: PR
+  #572; CRD ch.38 R38.6.4o item 12 (status note of 2026-12-02).
+- **The log lines about an Electrum server that is behind or ahead of the others name both heights.** They now
+  read, for example, "is at 4347317, 6 blocks ahead of the other servers (their tip is 4347311)". The old text
+  gave one height and did not say whose it was. A script that matches the old text needs the new one. Detail: PR
+  #572; CRD ch.38 R38.6.4o item 9 (status note of 2026-12-02).
+- **A reorganization of the chain is noticed on coins whose block headers differ in length.** The node keeps the
+  headers of the last few blocks to notice a reorganization, and then checks the stored transaction history
+  again. It asked for those headers as one list and cut the list into equal parts, which is wrong when the
+  headers have different lengths, as on VRSC: a reorganization could be noticed late, reported from a wrong
+  height, or missed. The headers are now asked one by one. A reorganization that had not happened was never
+  reported. Detail: PR #572; CRD ch.38 §38.5C (status note of 2026-12-02).
+
+## [0.5.0-beta.2] — 2026-11-29
+
+0.5.0-beta.1 was tagged but not published. 0.5.0-beta.2 is the first published 0.5.0 release: it contains
+everything in the 0.5.0-beta.1 section below, **including its breaking changes and upgrade notes**, and the
+fix listed here.
+
 ### Fixed
 
 #### QTUM and QRC20
@@ -5718,7 +5798,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.2...HEAD
+[0.5.0-beta.2]: https://github.com/kdf-reloaded/kdf/compare/v0.5.0-beta.1...v0.5.0-beta.2
 [0.5.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.2-beta.1...v0.5.0-beta.1
 [0.4.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.1-beta.1...v0.4.2-beta.1
 [0.4.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.4.0-beta.1...v0.4.1-beta.1

@@ -5,7 +5,8 @@
 
 use super::electrum_measure::{OutOfDate, NEAR_OFFSET_DEFAULT_MS};
 use super::electrum_pool::{parse_server_order, ElectrumPoolOptions, ElectrumPoolTimings, OpenedByCall, ProbeEnd,
-                           ProbeFailure, ServerOrder, ServerStateSnapshot};
+                           ProbeFailure, ResourceHold, ServerOrder, ServerStateSnapshot, RESOURCE_HOLD_BASE,
+                           RESOURCE_HOLD_CAP};
 use super::electrum_stub_server::{StubBehavior, StubServer};
 use super::*;
 use crate::utxo::UtxoRpcMode;
@@ -32,12 +33,15 @@ fn test_timings() -> ElectrumPoolTimings {
         short_repass: ms(30),
         suspension_base: ms(300),
         suspension_cap: ms(2_400),
+        resource_hold_base: ms(6_000),
+        resource_hold_cap: ms(72_000),
         call_budget: ms(3_000),
         budget_reserve: ms(100),
         round_floor: ms(100),
         remeasure_limit: ms(600),
         remeasure_cap: ms(7_200),
         activation_window: ms(300),
+        activation_recheck: ms(1_000),
         compare_limit: ms(60_000),
         confirm_floor: ms(200),
         poor_demotion: ms(900),
@@ -4114,8 +4118,9 @@ fn t38_6_4o_3_a_connection_behind_is_out_of_date_at_once_and_reversibly() {
             // The state is instant, the line waits for the warn delay and is then logged once, without a new event.
             wait_until("the behind line", || !warn_lines(ticker).is_empty()).await;
             assert_eq!(warn_lines(ticker), vec![format!(
-                "WARN {ticker}: Electrum server {} is 4 blocks behind the other servers (tip {H})",
-                c.addr()
+                "WARN {ticker}: Electrum server {} is at {}, 4 blocks behind the other servers (their tip is {H})",
+                c.addr(),
+                H - 4
             )]);
         }
 
@@ -4224,8 +4229,9 @@ fn t38_6_4o_9_a_lasting_ahead_episode_logs_once_and_clears_once() {
             wait_until("the ahead line", || !warn_lines(ticker).is_empty()).await;
             Timer::sleep(0.5).await;
             assert_eq!(warn_lines(ticker), vec![format!(
-                "WARN {ticker}: Electrum server {} is 10 blocks ahead of the other servers (tip {H})",
-                c.addr()
+                "WARN {ticker}: Electrum server {} is at {}, 10 blocks ahead of the other servers (their tip is {H})",
+                c.addr(),
+                H + 10
             )]);
         }
         a.set_tip(H + 10);
@@ -4681,8 +4687,9 @@ fn t38_6_4o_6_a_far_ahead_server_is_kept_out_of_the_reads() {
         if capturing {
             wait_until("the ahead line", || !warn_lines(ticker).is_empty()).await;
             assert_eq!(warn_lines(ticker), vec![format!(
-                "WARN {ticker}: Electrum server {} is 1000000 blocks ahead of the other servers (tip {H})",
-                liar.addr()
+                "WARN {ticker}: Electrum server {} is at {}, 1000000 blocks ahead of the other servers (their tip is {H})",
+                liar.addr(),
+                H + 1_000_000
             )]);
         }
 
@@ -5599,7 +5606,7 @@ fn t38_6_4o_6_a_far_ahead_server_fails_the_activation() {
         let client = agreement_pool("FARAHEAD", &[&liar, &x, &y], true);
         let error = activate_judged(&client).await.unwrap_err();
         let expected = format!(
-            "FARAHEAD: the Electrum servers disagree about the chain ({} at {}, {} at {}, {} at {}; tolerance 1 blocks). The node cannot tell which one is right; check the servers or remove the wrong ones from the coin's list",
+            "FARAHEAD: the Electrum servers disagree about the chain ({} at {}, {} at {}, {} at {}; tolerance 1 blocks; a server stayed more than 1 blocks ahead for 1 s). The node cannot tell which one is right; check the servers or remove the wrong ones from the coin's list",
             liar.addr(),
             H + 1_000_000,
             x.addr(),
@@ -6357,8 +6364,212 @@ fn t38_5c_no_listing_carries_a_tip_in_the_disagreement_state() {
     });
 }
 
+// ---- CRD ch.38 R38.6.4o item 12, status note of 2026-12-02: the re-check at activation -----------------------------
+
+/// A pool of `servers` (listed order, tip checks on, T = 1) whose re-check bound is `recheck`.
+fn recheck_pool(ticker: &'static str, servers: &[&StubServer], recheck: Duration) -> Arc<ElectrumClientImpl> {
+    checked_pool(
+        servers,
+        PoolSetup::new(ticker),
+        ElectrumPoolTimings {
+            activation_recheck: recheck,
+            ..test_timings()
+        },
+        script_draw(&[], 0.5),
+    )
+}
+
+/// Three stubs on one chain: the first `lead` blocks above `H`, the others at `H`; every header at a height is the same
+/// bytes on all of them.
+async fn far_ahead_stubs(lead: u64) -> [StubServer; 3] {
+    const H: u64 = 1_000;
+    let stubs = [stub_at(5, H + lead).await, stub_at(5, H).await, stub_at(5, H).await];
+    for stub in &stubs {
+        stub.set_default_block_header("aa");
+    }
+    stubs
+}
+
+/// T38.6.4o.25: with three stubs on one chain, two at H and one at H + T + 2, the two reaching H + T + 2 after the
+/// first judgment lets the activation succeed well before the bound; the far-ahead stub was asked for the header at
+/// H - T.
+#[test]
+fn t38_6_4o_25_a_lead_that_ends_lets_the_activation_pass() {
+    block_on(async {
+        const H: u64 = 1_000;
+        let [far, x, y] = far_ahead_stubs(3).await;
+        let client = recheck_pool("RECHECK25", &[&far, &x, &y], Duration::from_secs(10));
+        let started = Instant::now();
+        let observer = async {
+            wait_until("the far server to be asked for the header at H - T", || {
+                far.request_params(BLOCK_HEADER).contains(&json!([H - 1]))
+            })
+            .await;
+            // The first judgment has been made by now: the comparison ended and the window is over.
+            Timer::sleep(0.3).await;
+            x.set_tip(H + 3);
+            y.set_tip(H + 3);
+        };
+        let (result, _) = futures::future::join(activate_judged(&client), observer).await;
+        result.unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= ms(300),
+            "the activation did not wait for the lead to end: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(5), "{elapsed:?}");
+        assert!(client.chain_disagreement().is_none());
+    });
+}
+
+/// T38.6.4o.26: with the same stubs and the two staying at H, the activation fails when the bound has passed and not
+/// before, with the activation error whose parenthesis ends with the stayed-ahead clause.
+#[test]
+fn t38_6_4o_26_a_lead_that_stays_fails_the_activation_at_the_bound() {
+    block_on(async {
+        const H: u64 = 1_000;
+        let [far, x, y] = far_ahead_stubs(3).await;
+        let client = recheck_pool("RECHECK26", &[&far, &x, &y], Duration::from_secs(1));
+        client.activation_probe().await.unwrap();
+        let started = Instant::now();
+        let error = client.judge_activation().await.unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "failed before the bound: {elapsed:?}"
+        );
+        assert!(elapsed < Duration::from_secs(4), "{elapsed:?}");
+        assert_eq!(
+            error,
+            format!(
+                "RECHECK26: the Electrum servers disagree about the chain ({} at {}, {} at {}, {} at {}; tolerance 1 blocks; a server stayed more than 1 blocks ahead for 1 s). The node cannot tell which one is right; check the servers or remove the wrong ones from the coin's list",
+                far.addr(),
+                H + 3,
+                x.addr(),
+                H,
+                y.addr(),
+                H
+            )
+        );
+    });
+}
+
+/// T38.6.4o.27: with the same heights and the far-ahead stub answering another header at H - T, the activation fails
+/// before the bound with the activation error as it was.
+#[test]
+fn t38_6_4o_27_a_far_ahead_server_on_another_chain_fails_at_once() {
+    block_on(async {
+        const H: u64 = 1_000;
+        let [far, x, y] = far_ahead_stubs(3).await;
+        far.set_block_header(H - 1, "bb");
+        let client = recheck_pool("RECHECK27", &[&far, &x, &y], Duration::from_secs(10));
+        let started = Instant::now();
+        let error = activate_judged(&client).await.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(4), "{:?}", started.elapsed());
+        assert_eq!(
+            error,
+            format!(
+                "RECHECK27: the Electrum servers disagree about the chain ({} at {}, {} at {}, {} at {}; tolerance 1 blocks). The node cannot tell which one is right; check the servers or remove the wrong ones from the coin's list",
+                far.addr(),
+                H + 3,
+                x.addr(),
+                H,
+                y.addr(),
+                H
+            )
+        );
+    });
+}
+
+/// T38.6.4o.28: with two stubs on one chain more than T apart the activation succeeds as before, with no re-check;
+/// with three stubs within T of each other it takes no longer than before.
+#[test]
+fn t38_6_4o_28_the_recheck_leaves_the_other_judgments_alone() {
+    block_on(async {
+        const H: u64 = 5_000;
+        let (high, low) = (stub_at(5, H).await, stub_at(5, H - 1_000).await);
+        high.set_default_block_header("aa");
+        low.set_default_block_header("aa");
+        let started = Instant::now();
+        activate_judged(&recheck_pool("RECHECK28A", &[&low, &high], Duration::from_secs(10)))
+            .await
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+
+        let stubs = far_ahead_stubs(1).await;
+        let started = Instant::now();
+        activate_judged(&recheck_pool(
+            "RECHECK28B",
+            &[&stubs[0], &stubs[1], &stubs[2]],
+            Duration::from_secs(10),
+        ))
+        .await
+        .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2), "{:?}", started.elapsed());
+    });
+}
+
+/// The far-ahead stub loses its connection during the re-check: with fewer than three heights no server is far ahead,
+/// and the activation goes on.
+#[test]
+fn t38_6_4o_28_a_far_ahead_server_that_goes_away_lets_the_activation_go_on() {
+    block_on(async {
+        const H: u64 = 1_000;
+        let [far, x, y] = far_ahead_stubs(3).await;
+        let client = recheck_pool("RECHECK28C", &[&far, &x, &y], Duration::from_secs(10));
+        let started = Instant::now();
+        let observer = async {
+            wait_until("the far server to be asked for the header at H - T", || {
+                far.request_params(BLOCK_HEADER).contains(&json!([H - 1]))
+            })
+            .await;
+            Timer::sleep(0.3).await;
+            far.kill_connections();
+        };
+        let (result, _) = futures::future::join(activate_judged(&client), observer).await;
+        result.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5), "{:?}", started.elapsed());
+    });
+}
+
+/// T38.6.4o.29: the behind and ahead lines of a measurement round name the server's own height, the lag or lead and the
+/// agreed tip. (The lines of a change of state are asserted by the tests of item 9.)
+#[test]
+fn t38_6_4o_29_the_lines_of_a_measurement_round_name_both_heights() {
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        const H: u64 = 1_000;
+        for (ticker, own, word, count) in [("LINE29B", H - 4, "behind", 4), ("LINE29A", H + 10, "ahead", 10)] {
+            let (a, b, c) = (stub_at(5, H).await, stub_at(5, H).await, stub_at(5, own).await);
+            let client = checked_pool(
+                &[&a, &b, &c],
+                PoolSetup {
+                    order: ServerOrder::Measured,
+                    block_interval: Some(Duration::from_secs(60)),
+                    ..PoolSetup::new(ticker)
+                },
+                quiet_timings(),
+                script_draw(&[], 0.5),
+            );
+            client.activation_probe().await.unwrap();
+            wait_for_probe_end(&client).await;
+            if capturing {
+                let expected = format!(
+                    "WARN {ticker}: Electrum server {} is at {own}, {count} blocks {word} the other servers (their tip is {H})",
+                    c.addr(),
+                    word = if word == "behind" { "behind" } else { "ahead of" },
+                );
+                assert!(warn_lines(ticker).contains(&expected), "{:?}", warn_lines(ticker));
+            }
+        }
+    });
+}
+
 // ---- CRD ch.38 §38.5C, D38.5C.2 status note, amendment of 2026-11-18: the chain view ----------------------------------
 
+/// The method the chain view asks with, one request for each height (status note of 2026-12-02).
+const BLOCK_HEADER: &str = "blockchain.block.header";
+/// The method the chain view no longer uses.
 const BLOCK_HEADERS: &str = "blockchain.block.headers";
 
 /// An 80-byte header of the chain `tag` at `height` (hex); two chains differ at every height.
@@ -6369,10 +6580,17 @@ fn chain_hdr(tag: u8, height: u64) -> String {
     hex::encode(bytes)
 }
 
+/// Sets the header (hex) of `height` for the notifications, `blockchain.block.headers` and `blockchain.block.header` of
+/// `server` alike (the stub answers a single header from its own table).
+fn set_chain_both(server: &StubServer, height: u64, hex: &str) {
+    server.set_chain_header(height, hex);
+    server.set_block_header(height, hex);
+}
+
 /// Makes `server` serve the chain `tag` from `from` to `to`, both included.
 fn serve_chain(server: &StubServer, tag: u8, from: u64, to: u64) {
     for height in from..=to {
-        server.set_chain_header(height, &chain_hdr(tag, height));
+        set_chain_both(&server, height, &chain_hdr(tag, height));
     }
 }
 
@@ -6420,7 +6638,7 @@ async fn push_tip_and_settle(client: &Arc<ElectrumClientImpl>, server: &StubServ
 }
 
 /// A chain that only grows, one block at a time and with gaps: no event, no WARN, and exactly one header request per
-/// new tip.
+/// new height.
 #[test]
 fn t38_5c_chain_view_a_chain_that_only_grows_gives_no_event() {
     let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
@@ -6435,27 +6653,29 @@ fn t38_5c_chain_view_a_chain_that_only_grows_gives_no_event() {
             client.pool.chain_view_for_test().len() == 1
         })
         .await;
-        assert_eq!(server.requests(BLOCK_HEADERS), 0, "the first header needs no request");
+        assert_eq!(server.requests(BLOCK_HEADER), 0, "the first header needs no request");
 
         for n in 1..=10u64 {
             push_tip_and_settle(&client, &server, H + n, H + n).await;
-            assert_eq!(server.requests(BLOCK_HEADERS) as u64, n, "one request per new tip");
+            assert_eq!(server.requests(BLOCK_HEADER) as u64, n, "one request per new height");
         }
         // The view holds the last 2T + 2 = 4 heights.
         let heights: Vec<u64> = client.pool.chain_view_for_test().keys().copied().collect();
         assert_eq!(heights, vec![H + 7, H + 8, H + 9, H + 10]);
-        // A gap: the tip jumps by three; one request for the heights between.
+        // A gap: the tip jumps by three; one request for each height between, in one batch.
         push_tip_and_settle(&client, &server, H + 13, H + 13).await;
-        assert_eq!(server.requests(BLOCK_HEADERS), 11);
-        assert_eq!(
-            server.request_params(BLOCK_HEADERS).last().cloned(),
-            Some(json!([H + 10, 3]))
-        );
+        assert_eq!(server.requests(BLOCK_HEADER), 13);
+        assert_eq!(server.request_params(BLOCK_HEADER)[10..].to_vec(), vec![
+            json!([H + 10]),
+            json!([H + 11]),
+            json!([H + 12])
+        ]);
         // The same tip again, and a lower one, cost nothing.
         server.push_header(H + 13);
         server.push_header(H + 12);
         Timer::sleep(0.1).await;
-        assert_eq!(server.requests(BLOCK_HEADERS), 11);
+        assert_eq!(server.requests(BLOCK_HEADER), 13);
+        assert_eq!(server.requests(BLOCK_HEADERS), 0);
 
         assert_eq!(events_in(&mut events), 0);
         if capturing {
@@ -6490,7 +6710,7 @@ fn t38_5c_chain_view_a_reorganization_gives_one_event_and_one_warn() {
 
         // The server replaces the heights H + 9 and H + 10 and then pushes H + 11.
         for height in [H + 9, H + 10, H + 11] {
-            server.set_chain_header(height, &chain_hdr(2, height));
+            set_chain_both(&server, height, &chain_hdr(2, height));
         }
         push_tip_and_settle(&client, &server, H + 11, H + 11).await;
         assert_eq!(events_in(&mut first), 1);
@@ -6506,13 +6726,14 @@ fn t38_5c_chain_view_a_reorganization_gives_one_event_and_one_warn() {
         for height in [H + 9, H + 10, H + 11] {
             assert_eq!(view[&height], hex::decode(chain_hdr(2, height)).unwrap());
         }
-        // One request for the gap, one over the whole view.
-        assert_eq!(server.requests(BLOCK_HEADERS), 10 + 2);
+        // One request for the height between, then four over the whole view.
+        assert_eq!(server.requests(BLOCK_HEADER), 10 + 1 + 4);
         assert_eq!(
-            server.request_params(BLOCK_HEADERS).last().cloned(),
-            Some(json!([H + 7, 4])),
+            server.request_params(BLOCK_HEADER)[11..].to_vec(),
+            (H + 7..=H + 10).map(|height| json!([height])).collect::<Vec<_>>(),
             "the whole view: the heights H + 7 to H + 10 (the lowest height the view held)"
         );
+        assert_eq!(server.requests(BLOCK_HEADERS), 0);
         let warns = |ticker| warn_lines(ticker);
         if capturing {
             assert_eq!(warns(ticker), vec![format!(
@@ -6523,12 +6744,12 @@ fn t38_5c_chain_view_a_reorganization_gives_one_event_and_one_warn() {
 
         // The chain 1 comes back, and then the chain 2 again: each change is an event and a WARN of its own.
         for height in [H + 9, H + 10, H + 11, H + 12] {
-            server.set_chain_header(height, &chain_hdr(1, height));
+            set_chain_both(&server, height, &chain_hdr(1, height));
         }
         push_tip_and_settle(&client, &server, H + 12, H + 12).await;
         assert_eq!(events_in(&mut first), 1);
         for height in [H + 9, H + 10, H + 11, H + 12, H + 13] {
-            server.set_chain_header(height, &chain_hdr(2, height));
+            set_chain_both(&server, height, &chain_hdr(2, height));
         }
         push_tip_and_settle(&client, &server, H + 13, H + 13).await;
         assert_eq!(events_in(&mut first), 1);
@@ -6670,7 +6891,7 @@ fn t38_5c_chain_view_an_out_of_date_connection_feeds_nothing() {
         assert!(client.chain_disagreement().is_none());
         Timer::sleep(0.15).await;
         assert!(client.pool.chain_check_idle_for_test());
-        assert_eq!(c.requests(BLOCK_HEADERS), 0);
+        assert_eq!(c.requests(BLOCK_HEADER), 0);
         let view = client.pool.chain_view_for_test();
         assert_eq!(view.keys().copied().collect::<Vec<_>>(), vec![H]);
         assert_eq!(view[&H], hex::decode(chain_hdr(1, H)).unwrap());
@@ -6714,8 +6935,14 @@ fn t38_5c_chain_view_the_disagreement_state_feeds_nothing() {
         Timer::sleep(0.1).await;
         assert!(client.chain_disagreement().is_some());
         assert!(client.pool.chain_check_idle_for_test());
+        // No stub was asked for a height the view would have asked for (the comparisons ask at H - 1).
         for stub in &stubs {
-            assert_eq!(stub.requests(BLOCK_HEADERS), 0);
+            for height in [H, H + 1, H + 2] {
+                assert!(
+                    !stub.request_params(BLOCK_HEADER).contains(&json!([height])),
+                    "{height}"
+                );
+            }
         }
         assert_eq!(
             client.pool.chain_view_for_test().keys().copied().collect::<Vec<_>>(),
@@ -6725,7 +6952,7 @@ fn t38_5c_chain_view_the_disagreement_state_feeds_nothing() {
     });
 }
 
-/// A header request that fails, and one that is not answered, conclude nothing; the next tip is checked normally.
+/// A header batch that fails, and one that is not answered, conclude nothing; the next tip is checked normally.
 #[test]
 fn t38_5c_chain_view_a_failed_or_unanswered_request_concludes_nothing() {
     block_on(async {
@@ -6739,9 +6966,9 @@ fn t38_5c_chain_view_a_failed_or_unanswered_request_concludes_nothing() {
 
         // A different chain from H + 1 on, but the request fails.
         serve_chain(&server, 2, H + 1, H + 6);
-        server.set_error(BLOCK_HEADERS, "boom");
+        server.set_error(BLOCK_HEADER, "boom");
         server.set_tip(H + 2);
-        wait_until("the failing request", || server.requests(BLOCK_HEADERS) == 2).await;
+        wait_until("the failing request", || server.requests(BLOCK_HEADER) == 2).await;
         wait_until("the check to end", || client.pool.chain_check_idle_for_test()).await;
         assert_eq!(
             client.pool.chain_view_for_test().keys().next_back().copied(),
@@ -6750,10 +6977,11 @@ fn t38_5c_chain_view_a_failed_or_unanswered_request_concludes_nothing() {
         assert_eq!(events_in(&mut events), 0);
 
         // Not answered within the request bound (400 ms).
-        server.clear_error(BLOCK_HEADERS);
-        server.set_reply_delay(BLOCK_HEADERS, ms(2_000));
+        server.clear_error(BLOCK_HEADER);
+        server.set_reply_delay(BLOCK_HEADER, ms(2_000));
         server.set_tip(H + 3);
-        wait_until("the unanswered request", || server.requests(BLOCK_HEADERS) == 3).await;
+        // The two heights since H + 1 go in one batch.
+        wait_until("the unanswered request", || server.requests(BLOCK_HEADER) == 4).await;
         wait_until("the check to end", || client.pool.chain_check_idle_for_test()).await;
         assert_eq!(
             client.pool.chain_view_for_test().keys().next_back().copied(),
@@ -6763,7 +6991,7 @@ fn t38_5c_chain_view_a_failed_or_unanswered_request_concludes_nothing() {
 
         // The connection that timed out is dropped and suspended; the maintenance pass joins it again, and the tip
         // it reports is checked normally: the heights since H + 1 are asked for, and the difference is found.
-        server.set_reply_delay(BLOCK_HEADERS, Duration::ZERO);
+        server.set_reply_delay(BLOCK_HEADER, Duration::ZERO);
         wait_until("the suspension to end", || {
             snap_of(&client, &server).suspended_until.is_none()
         })
@@ -6775,42 +7003,56 @@ fn t38_5c_chain_view_a_failed_or_unanswered_request_concludes_nothing() {
         })
         .await;
         assert_eq!(events_in(&mut events), 1);
-        assert_eq!(server.request_params(BLOCK_HEADERS)[3], json!([H + 1, 2]));
+        // The heights since H + 1 in one batch of two, then the three of the whole view (H - 2 to H) with the change.
+        assert_eq!(server.requests(BLOCK_HEADER), 4 + 2 + 3);
+        assert_eq!(server.request_params(BLOCK_HEADER)[4..6].to_vec(), vec![
+            json!([H + 1]),
+            json!([H + 2])
+        ]);
         // Then the next tip is checked as usual.
         push_tip_and_settle(&client, &server, H + 4, H + 4).await;
         assert_eq!(events_in(&mut events), 0);
     });
 }
 
-/// An answer that is not a list of the asked count of headers concludes nothing either.
+/// A batch in which the answer for H + 1 is `bad` concludes nothing: the view is unchanged and no event is given.
+async fn a_bad_answer_concludes_nothing(ticker: &'static str, bad: Result<Json, Json>) {
+    const H: u64 = 1_000;
+    let server = chain_stub(H).await;
+    let client = chain_client(ticker, &[&server], quiet_timings());
+    let mut events = client.pool.subscribe_chain_changes();
+    join_with_heights(&client, &[&server]).await;
+    wait_until("the view", || client.pool.chain_view_for_test().len() == 1).await;
+    match bad {
+        Ok(result) => server.set_params_result(BLOCK_HEADER, json!([H + 1]), result),
+        Err(error) => server.set_params_error(BLOCK_HEADER, json!([H + 1]), error),
+    }
+    // The tip H + 3 asks for H, H + 1 and H + 2 in one batch.
+    server.set_tip(H + 3);
+    wait_until("the batch", || server.requests(BLOCK_HEADER) == 3).await;
+    wait_until("the check to end", || client.pool.chain_check_idle_for_test()).await;
+    assert_eq!(
+        client.pool.chain_view_for_test().keys().copied().collect::<Vec<_>>(),
+        vec![H],
+        "{ticker}"
+    );
+    assert_eq!(events_in(&mut events), 0, "{ticker}");
+}
+
+/// A batch with an answer shorter than a base header concludes nothing, and so does one with an error answer, one
+/// with an answer that is not a hex string and one with an answer that is not a string at all.
 #[test]
-fn t38_5c_chain_view_an_answer_that_does_not_split_concludes_nothing() {
+fn t38_5c_chain_view_a_bad_answer_in_a_batch_concludes_nothing() {
     block_on(async {
-        const H: u64 = 1_000;
-        let server = chain_stub(H).await;
-        let client = chain_client("CHV7", &[&server], quiet_timings());
-        let mut events = client.pool.subscribe_chain_changes();
-        join_with_heights(&client, &[&server]).await;
-        wait_until("the view", || client.pool.chain_view_for_test().len() == 1).await;
-        // 1 header of 5 bytes: the stride is below a base header.
-        server.set_params_result(
-            BLOCK_HEADERS,
-            json!([H, 1]),
-            json!({"count": 1, "hex": "0102030405", "max": 2016}),
-        );
-        server.set_tip(H + 1);
-        wait_until("the request", || server.requests(BLOCK_HEADERS) == 1).await;
-        wait_until("the check to end", || client.pool.chain_check_idle_for_test()).await;
-        assert_eq!(
-            client.pool.chain_view_for_test().keys().copied().collect::<Vec<_>>(),
-            vec![H]
-        );
-        assert_eq!(events_in(&mut events), 0);
+        // 5 bytes: below a base header.
+        a_bad_answer_concludes_nothing("CHV7A", Ok(json!("0102030405"))).await;
+        a_bad_answer_concludes_nothing("CHV7B", Err(json!({"code": 1, "message": "no such header"}))).await;
+        a_bad_answer_concludes_nothing("CHV7C", Ok(json!("xyz"))).await;
+        a_bad_answer_concludes_nothing("CHV7D", Ok(json!({"hex": "00"}))).await;
     });
 }
 
-/// A header list whose headers carry a merged-mining proof is cut at its even stride, and the bytes after the base
-/// header do not make a difference.
+/// Headers that carry a merged-mining proof: the bytes after the base header make no difference.
 #[test]
 fn t38_5c_chain_view_the_bytes_after_the_base_header_make_no_difference() {
     block_on(async {
@@ -6821,8 +7063,8 @@ fn t38_5c_chain_view_the_bytes_after_the_base_header_make_no_difference() {
         join_with_heights(&client, &[&server]).await;
         wait_until("the view", || client.pool.chain_view_for_test().len() == 1).await;
         // The same base header at H, served with a 40-byte proof; the tip carries another proof length.
-        server.set_chain_header(H, &format!("{}{}", chain_hdr(1, H), "ab".repeat(40)));
-        server.set_chain_header(H + 1, &format!("{}{}", chain_hdr(1, H + 1), "cd".repeat(40)));
+        set_chain_both(&server, H, &format!("{}{}", chain_hdr(1, H), "ab".repeat(40)));
+        set_chain_both(&server, H + 1, &format!("{}{}", chain_hdr(1, H + 1), "cd".repeat(40)));
         push_tip_and_settle(&client, &server, H + 1, H + 1).await;
         assert_eq!(events_in(&mut events), 0);
     });
@@ -6843,5 +7085,545 @@ fn t38_5c_chain_view_one_connected_server_sees_its_chain_change() {
         serve_chain(&server, 2, H + 1, H + 2);
         push_tip_and_settle(&client, &server, H + 2, H + 2).await;
         assert_eq!(events_in(&mut events), 1);
+    });
+}
+
+// ---- the resource refusal and the busy answer (CRD ch.38 R38.6.4d item 3, R38.6.4e item 1, R38.6.4f item 1) ------
+
+const GET_TX: &str = "blockchain.transaction.get";
+const REFUSAL: &str = "excessive resource usage";
+
+fn refusal() -> Json { json!({"code": -101, "message": REFUSAL}) }
+
+fn busy() -> Json { json!({"code": -102, "message": "server busy - request timed out"}) }
+
+/// The hold lengths are 300 s, 600 s, 1200 s, 2400 s, then 3600 s; a served request brings them back to 300 s.
+/// A refusal that arrives while a hold runs is part of that hold.
+#[test]
+fn the_hold_doubles_up_to_the_cap_and_a_served_request_resets_it() {
+    let mut hold = ResourceHold::default();
+    let mut now = 1_000_000.;
+    assert!(hold.left(now).is_none());
+    let mut lengths = Vec::new();
+    for _ in 0..6 {
+        let secs = hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP).unwrap();
+        assert!(hold.left(now).is_some() && hold.left(now + secs - 0.5).is_some());
+        assert!(hold.left(now + secs).is_none());
+        // A second refusal while the hold runs neither starts a hold nor lengthens it.
+        assert_eq!(hold.on_refusal(now + 1., RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP), None);
+        assert!(hold.left(now + secs).is_none());
+        lengths.push(secs as u64);
+        now += secs;
+    }
+    assert_eq!(lengths, vec![300, 600, 1200, 2400, 3600, 3600]);
+    // An answer served while the hold runs proves nothing: the doubling stays.
+    let secs = hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP).unwrap();
+    hold.on_served(now + 1.);
+    assert!(secs > 0. && hold.left(now + 1.).is_some());
+    hold.lapse();
+    assert_eq!(
+        hold.on_refusal(now + 2., RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP)
+            .map(|secs| secs as u64),
+        Some(3600)
+    );
+    hold.lapse();
+    hold.on_served(now + 3.);
+    assert_eq!(
+        hold.on_refusal(now, RESOURCE_HOLD_BASE, RESOURCE_HOLD_CAP)
+            .map(|secs| secs as u64),
+        Some(300)
+    );
+}
+
+/// An error answer to `server.version` with code 1 removes the server, as before.
+#[test]
+fn a_version_rejection_with_code_one_removes_the_server() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_version_error(Some(json!({"code": 1, "message": "unsupported protocol version: 1.4"})));
+        let client = pool_client(&[&server], 1, None, test_timings());
+        client.pool.run_pass().await;
+        let state = snap(&client, 0);
+        assert!(state.removed && state.hold_left.is_none(), "{state:?}");
+    });
+}
+
+/// -102 at `server.version`, any other code, no code and a value that is no object: not removed, suspended like after a
+/// failed attempt, not on hold.
+#[test]
+fn other_error_answers_to_server_version_suspend_and_do_not_remove() {
+    block_on(async {
+        for error in [
+            busy(),
+            json!({"code": -32603, "message": "internal error"}),
+            json!({"message": "no code"}),
+            json!({"code": "-101", "message": "a string code is no code"}),
+            json!("a plain string"),
+        ] {
+            let server = StubServer::start(StubBehavior::Answer).await;
+            server.set_version_error(Some(error.clone()));
+            let client = pool_client(&[&server], 1, None, test_timings());
+            client.pool.run_pass().await;
+            let state = snap(&client, 0);
+            assert!(!state.removed, "{error}: {state:?}");
+            assert!(
+                state.suspended_until.is_some() && state.suspension_level == 1,
+                "{error}: {state:?}"
+            );
+            assert!(
+                state.hold_left.is_none() && state.hold_refusals == 0,
+                "{error}: {state:?}"
+            );
+            assert!(!state.connected, "{error}");
+        }
+    });
+}
+
+/// -101 at `server.version`: the server stays in the pool and is on hold; no path connects it while the hold runs
+/// (maintenance pass, the retry of an ordinary request, a directed request, a probe, the activation probe); after the
+/// hold lapses it connects and serves, and the doubling starts over (the served request resets it, the connection
+/// alone does not).
+#[test]
+fn a_resource_refusal_at_server_version_holds_the_server_against_every_path() {
+    block_on(async {
+        let held = StubServer::start(StubBehavior::Answer).await;
+        held.set_version_error(Some(refusal()));
+        let other = StubServer::start(StubBehavior::BlackHoleRequests).await;
+        let client = measured_pool(
+            &[&held, &other],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        client.pool.run_pass().await;
+        let state = snap(&client, 0);
+        assert!(!state.removed && !state.connected && !state.maintained, "{state:?}");
+        assert!(state.hold_left.is_some() && state.hold_refusals == 1, "{state:?}");
+        assert_eq!(held.accepted(), 1);
+        assert_eq!(held.requests("server.version"), 1);
+        // The held server counts as usable.
+        assert_eq!(client.pool.usable_count(), 2);
+
+        // A maintenance pass, also when it is short of the floor, leaves it alone.
+        client.pool.run_pass().await;
+        // An ordinary request that no maintained server answers: the retry names the held server once, at once.
+        let error = ask(&client, "blockchain.block.header").await.unwrap_err();
+        assert_eq!(error.matches(held.addr().as_str()).count(), 1, "{error}");
+        assert!(
+            error.contains("on hold after a resource-limit refusal, for another"),
+            "{error}"
+        );
+        // A directed request.
+        let error = client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &held.addr())
+            .await
+            .unwrap_err();
+        assert!(error.contains("on hold after a resource-limit refusal"), "{error}");
+        // A re-measure round, once the suspension of the first refusal is over: the server is no candidate.
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        // A probe of the server and the activation probe.
+        assert!(!client.pool.probe_server(&held.addr(), ms(500)).await);
+        client.activation_probe().await.unwrap();
+        wait_until("the probe to end", || client.pool.probe_ended()).await;
+        assert_eq!(held.accepted(), 1, "nothing reached the held server");
+        assert_eq!(held.requests("server.version"), 1);
+        // The attempts did not count as failures of the suspension and did not lengthen the hold.
+        let state = snap(&client, 0);
+        assert_eq!(state.suspension_level, 1, "{state:?}");
+        assert_eq!(state.hold_refusals, 1, "{state:?}");
+
+        // The hold lapses: the server connects on a directed request and serves, and the doubling starts over.
+        held.set_version_error(None);
+        client.pool.lapse_hold_for_test(&held.addr());
+        client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &held.addr())
+            .await
+            .unwrap();
+        assert_eq!(held.accepted(), 2);
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_none() && state.hold_refusals == 0, "{state:?}");
+    });
+}
+
+/// A server that accepts `server.version` and refuses the first request with -101, again and again: the holds double
+/// (the establishment does not reset the doubling); after a served request the next hold is the base one again.
+#[test]
+fn a_refusal_after_a_negotiated_connection_keeps_the_doubling_until_a_request_is_served() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_error_object(GET_TX, refusal());
+        let client = pool_client(&[&server], 1, None, test_timings());
+        let base = test_timings().resource_hold_base.as_secs_f64();
+        for (round, factor) in [(1u32, 1.), (2, 2.), (3, 4.)] {
+            let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+            let state = snap(&client, 0);
+            let left = state.hold_left.expect("on hold");
+            assert!(
+                left <= base * factor && left > base * factor * 0.5,
+                "{round}: {left} {state:?}"
+            );
+            assert_eq!(state.hold_refusals, round, "{state:?}");
+            client.pool.lapse_hold_for_test(&server.addr());
+        }
+        assert_eq!(server.requests(GET_TX), 3);
+        // The server serves a request: the next hold is the base one again.
+        server.clear_error(GET_TX);
+        client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &server.addr())
+            .await
+            .unwrap();
+        assert_eq!(snap(&client, 0).hold_refusals, 0);
+        server.set_error_object(GET_TX, refusal());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        let state = snap(&client, 0);
+        assert_eq!(state.hold_refusals, 1, "{state:?}");
+        assert!(state.hold_left.unwrap() <= base, "{state:?}");
+    });
+}
+
+/// A busy answer is not a served request: it does not reset the doubling.
+#[test]
+fn a_busy_answer_does_not_reset_the_doubling() {
+    block_on(async {
+        let server = StubServer::start(StubBehavior::Answer).await;
+        server.set_error_object(GET_TX, refusal());
+        let client = pool_client(&[&server], 1, None, test_timings());
+        for _ in 0..2 {
+            let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+            client.pool.lapse_hold_for_test(&server.addr());
+        }
+        assert_eq!(snap(&client, 0).hold_refusals, 2);
+        server.set_error_object(GET_TX, busy());
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        assert_eq!(snap(&client, 0).hold_refusals, 2);
+        // An ordinary error answer counts as served.
+        server.set_error_object(GET_TX, json!({"code": -32603, "message": "internal error"}));
+        let _ = client.pool.route_directed(rpc(GET_TX, vec![]), &server.addr()).await;
+        assert_eq!(snap(&client, 0).hold_refusals, 0);
+    });
+}
+
+/// A resource refusal on an established session of a server: the request moves on, the server is on hold, its session
+/// is closed, it stays in the pool and in the maintained order of the others; a batch likewise.
+#[test]
+fn a_resource_refusal_moves_the_request_on_and_holds_the_server() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[0].set_error_object(GET_TX, refusal());
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert_eq!(servers[0].requests(GET_TX), 1);
+        assert_eq!(servers[2].requests(GET_TX), 0);
+        wait_until("the session of the first server to close", || {
+            servers[0].open_connections() == 0
+        })
+        .await;
+        let state = snap(&client, 0);
+        assert!(!state.removed && !state.maintained && !state.connected, "{state:?}");
+        assert!(state.hold_left.is_some(), "{state:?}");
+        assert_eq!(maintained(&client), vec![1, 2]);
+        // Not asked again, by the next request either (no session, held).
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert_eq!(servers[0].requests(GET_TX), 1);
+        assert_eq!(servers[0].accepted(), 1);
+
+        // A batch with a resource refusal in one element.
+        let balance = "blockchain.scripthash.get_balance";
+        servers[1].set_error_object(balance, refusal());
+        let batch = batch_of(&[balance, "blockchain.scripthash.listunspent"]);
+        assert_eq!(route_to(&client, batch).await.unwrap(), servers[2].addr());
+        assert_eq!(servers[1].requests(balance), 1);
+        assert!(snap(&client, 1).hold_left.is_some());
+        assert_eq!(maintained(&client), vec![2]);
+    });
+}
+
+/// The refusal moves every request on, a broadcast included.
+#[test]
+fn a_resource_refusal_moves_a_broadcast_on() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[0].set_error_object(BROADCAST, refusal());
+        assert_eq!(ask(&client, BROADCAST).await.unwrap(), servers[1].addr());
+        assert!(snap(&client, 0).hold_left.is_some());
+    });
+}
+
+/// A busy answer moves a read-only request on and closes nothing, holds nothing; any other request keeps that answer.
+#[test]
+fn a_busy_answer_moves_a_read_only_request_on_and_stays_the_answer_of_any_other() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[0].set_error_object(GET_TX, busy());
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert_eq!(servers[0].requests(GET_TX), 1);
+        assert_eq!(servers[0].open_connections(), 1);
+        assert_eq!(maintained(&client), vec![0, 1, 2]);
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_none() && state.hold_refusals == 0, "{state:?}");
+
+        // A broadcast that timed out on the server may have gone through: the busy answer is the answer.
+        servers[0].set_error_object(BROADCAST, busy());
+        let (addr, response) = client
+            .pool
+            .route(rpc(BROADCAST, vec![]), client.pool.timings.call_budget)
+            .await
+            .unwrap();
+        assert_eq!(addr.0, servers[0].addr());
+        match response {
+            JsonRpcResponseEnum::Single(single) => assert_eq!(single.error["code"], json!(-102)),
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(servers[1].requests(BROADCAST), 0);
+        assert_eq!(servers[0].open_connections(), 1);
+    });
+}
+
+/// Every server refusing: the request fails and names each server once with its reason, which is not the
+/// "every server answered an error" kind.
+#[test]
+fn every_server_refusing_fails_the_request_naming_each_server_once() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        for server in &servers {
+            server.set_error_object(GET_TX, refusal());
+        }
+        let error = ask(&client, GET_TX).await.unwrap_err();
+        for server in &servers {
+            assert_eq!(error.matches(server.addr().as_str()).count(), 1, "{error}");
+            assert_eq!(server.requests(GET_TX), 1);
+        }
+        assert_eq!(error.matches("refused for its resource limit").count(), 3, "{error}");
+        assert!(!error.contains(REFUSAL), "no text of the server: {error}");
+        assert!(
+            !super::electrum_pool::every_server_answered_an_error(TICKER, &error),
+            "{error}"
+        );
+        assert!((0..3).all(|rank| snap(&client, rank).hold_left.is_some()));
+        assert_eq!(client.pool.usable_count(), 3);
+    });
+}
+
+/// A directed request returns the refusal itself as the answer of that server, and the server is held.
+#[test]
+fn a_directed_request_returns_the_refusal_and_holds_the_server() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        servers[1].set_error_object(GET_TX, refusal());
+        let (_, response) = client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &servers[1].addr())
+            .await
+            .unwrap();
+        match response {
+            JsonRpcResponseEnum::Single(single) => assert_eq!(single.error["code"], json!(-101)),
+            other => panic!("{other:?}"),
+        }
+        assert!(snap(&client, 1).hold_left.is_some());
+        assert!(client
+            .pool
+            .route_directed(rpc(GET_TX, vec![]), &servers[1].addr())
+            .await
+            .unwrap_err()
+            .contains("on hold"));
+    });
+}
+
+/// A served host of the capability rule that gets a resource refusal stays in the served list.
+#[test]
+fn a_served_host_that_is_refused_stays_in_the_served_list() {
+    block_on(async {
+        let (servers, client) = three_maintained(false).await;
+        let history = "blockchain.contract.event.get_history";
+        servers[0].set_result(history, json!([]));
+        assert_eq!(ask(&client, history).await.unwrap(), servers[0].addr());
+        assert_eq!(client.pool.contract_history_servers().0, vec![servers[0].addr()]);
+        servers[0].set_error_object(GET_TX, refusal());
+        assert_eq!(ask(&client, GET_TX).await.unwrap(), servers[1].addr());
+        assert!(snap(&client, 0).hold_left.is_some());
+        assert_eq!(client.pool.contract_history_servers().0, vec![servers[0].addr()]);
+    });
+}
+
+/// A re-measure round leaves a held server alone: no connection, no change of the hold, of its doubling or of its
+/// suspension; the other servers are measured; once the hold has lapsed the next round connects the server. A -101
+/// answer to `server.version` of a measuring connection starts a hold.
+#[test]
+fn a_remeasure_round_does_not_connect_a_held_server() {
+    block_on(async {
+        let held = stub_at(5, 100).await;
+        let other = stub_at(5, 100).await;
+        held.set_version_error(Some(refusal()));
+        let client = measured_pool(
+            &[&held, &other],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(2), 0.5),
+        );
+        // A -101 at `server.version` of a measuring connection, no hold running: a hold starts.
+        client.pool.run_remeasure_round().await;
+        let before = snap_of(&client, &held);
+        assert!(before.hold_left.is_some() && before.hold_refusals == 1, "{before:?}");
+        assert_eq!(held.accepted(), 1);
+        assert_eq!(other.requests(HEADERS), 1);
+        // The suspensions of the first round are over.
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        let after = snap_of(&client, &held);
+        assert_eq!(held.accepted(), 1, "nothing reached the held server");
+        assert_eq!(held.requests("server.version"), 1);
+        assert_eq!(after.hold_refusals, 1, "{after:?}");
+        assert!(after.hold_left.unwrap() <= before.hold_left.unwrap(), "{after:?}");
+        assert_eq!(after.suspension_level, before.suspension_level, "{after:?}");
+        assert_eq!(other.requests(HEADERS), 2, "the other server is measured again");
+        // The hold lapses: the next round connects the server.
+        held.set_version_error(None);
+        client.pool.lapse_hold_for_test(&held.addr());
+        client.pool.run_remeasure_round().await;
+        assert_eq!(held.accepted(), 2);
+        assert_eq!(held.requests(HEADERS), 1);
+    });
+}
+
+/// A -101 answer to the header request of a measurement, no hold running, starts a hold; the server is not asked again
+/// by the next round.
+#[test]
+fn a_resource_refusal_at_the_header_request_of_a_measurement_starts_a_hold() {
+    block_on(async {
+        let server = stub_at(5, 100).await;
+        server.set_error_object(HEADERS, refusal());
+        let client = measured_pool(
+            &[&server],
+            None,
+            ServerOrder::Measured,
+            test_timings(),
+            None,
+            script_draw(&identity(1), 0.5),
+        );
+        client.pool.run_remeasure_round().await;
+        let state = snap(&client, 0);
+        assert!(state.hold_left.is_some() && state.hold_refusals == 1, "{state:?}");
+        assert_eq!(server.requests(HEADERS), 1);
+        Timer::sleep(0.4).await;
+        client.pool.run_remeasure_round().await;
+        assert_eq!(server.accepted(), 1);
+        assert_eq!(server.requests(HEADERS), 1);
+        assert_eq!(snap(&client, 0).hold_refusals, 1);
+    });
+}
+
+/// A header of the chain `tag` at `height` whose length, in bytes, is one of the lengths VRSC headers have; the base
+/// header (the first 80 bytes) is that of [`chain_hdr`].
+fn long_hdr(tag: u8, height: u64) -> String {
+    const LENGTHS: [usize; 4] = [1_487, 2_479, 3_855, 2_535];
+    let length = LENGTHS[(height % 4) as usize];
+    format!("{}{}", chain_hdr(tag, height), "ab".repeat(length - 80))
+}
+
+/// Makes `server` serve the chain `tag` with headers of different lengths from `from` to `to`, both included.
+fn serve_long_chain(server: &StubServer, tag: u8, from: u64, to: u64) {
+    for height in from..=to {
+        set_chain_both(&server, height, &long_hdr(tag, height));
+    }
+}
+
+/// T38.5C.11: with headers of different lengths a growing chain is followed height by height: only
+/// `blockchain.block.header` requests, no `blockchain.block.headers` request, the view holds the right base header at
+/// each height, no WARN and no event. A tip that is 4 and then 2 heights above the view's highest is asked for in one
+/// batch of 4 and one of 2.
+#[test]
+fn t38_5c_11_headers_of_different_lengths_are_followed_height_by_height() {
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        const H: u64 = 1_000;
+        let ticker = "CHV11";
+        let server = chain_stub(H).await;
+        serve_long_chain(&server, 1, H - 10, H + 40);
+        let client = chain_client(ticker, &[&server], quiet_timings());
+        let mut events = client.pool.subscribe_chain_changes();
+        join_with_heights(&client, &[&server]).await;
+        wait_until("the view to take the first header", || {
+            client.pool.chain_view_for_test().len() == 1
+        })
+        .await;
+        push_tip_and_settle(&client, &server, H + 4, H + 4).await;
+        push_tip_and_settle(&client, &server, H + 6, H + 6).await;
+
+        assert_eq!(server.requests(BLOCK_HEADERS), 0);
+        assert_eq!(
+            server.request_params(BLOCK_HEADER),
+            (H..H + 6).map(|height| json!([height])).collect::<Vec<_>>()
+        );
+        let batches: Vec<usize> = server
+            .request_messages()
+            .iter()
+            .filter_map(|message| message.as_array().map(Vec::len))
+            .collect();
+        assert_eq!(batches, vec![4, 2], "one batch for each tip");
+        let view = client.pool.chain_view_for_test();
+        assert_eq!(
+            view.keys().copied().collect::<Vec<_>>(),
+            (H + 3..=H + 6).collect::<Vec<_>>()
+        );
+        for height in H + 3..=H + 6 {
+            assert_eq!(view[&height], hex::decode(chain_hdr(1, height)).unwrap(), "{height}");
+        }
+        assert_eq!(events_in(&mut events), 0);
+        if capturing {
+            assert!(warn_lines(ticker).is_empty(), "{:?}", warn_lines(ticker));
+        }
+    });
+}
+
+/// T38.5C.12: with the same stub, a view of H - 3 to H and a new tip H + 2 on a chain that differs from H - 1: one
+/// WARN naming H - 1, one chain-changed event, and the view holds the new chain.
+#[test]
+fn t38_5c_12_a_change_is_found_at_the_right_height_with_headers_of_different_lengths() {
+    let capturing = crate::eth::alloy_compat::transport::test_support::install_log_capture();
+    block_on(async {
+        const H: u64 = 1_000;
+        let ticker = "CHV12";
+        let server = chain_stub(H - 3).await;
+        serve_long_chain(&server, 1, H - 13, H + 40);
+        let client = chain_client(ticker, &[&server], quiet_timings());
+        let mut events = client.pool.subscribe_chain_changes();
+        join_with_heights(&client, &[&server]).await;
+        wait_until("the view to take the first header", || {
+            client.pool.chain_view_for_test().len() == 1
+        })
+        .await;
+        push_tip_and_settle(&client, &server, H, H).await;
+        assert_eq!(
+            client.pool.chain_view_for_test().keys().copied().collect::<Vec<_>>(),
+            (H - 3..=H).collect::<Vec<_>>()
+        );
+        assert_eq!(events_in(&mut events), 0);
+
+        // The chain differs from H - 1 on.
+        serve_long_chain(&server, 2, H - 1, H + 2);
+        push_tip_and_settle(&client, &server, H + 2, H + 2).await;
+        assert_eq!(server.requests(BLOCK_HEADERS), 0);
+        assert_eq!(events_in(&mut events), 1);
+        let view = client.pool.chain_view_for_test();
+        assert_eq!(
+            view.keys().copied().collect::<Vec<_>>(),
+            (H - 1..=H + 2).collect::<Vec<_>>()
+        );
+        for height in H - 1..=H + 2 {
+            assert_eq!(view[&height], hex::decode(chain_hdr(2, height)).unwrap(), "{height}");
+        }
+        if capturing {
+            assert_eq!(warn_lines(ticker), vec![format!(
+                "WARN {ticker}: the Electrum servers report a reorganization of the chain from height {}",
+                H - 1
+            )]);
+        }
     });
 }
