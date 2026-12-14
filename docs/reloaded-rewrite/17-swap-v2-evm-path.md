@@ -457,6 +457,29 @@ section). A longer range is searched as consecutive windows that neither
 overlap nor skip a block. `W` starts at the coin's `logs_block_range` (coins
 file, default 1,000) and never rises above it.
 
+> **Status note (2026-12-14, Spec Reader addition; to R17.8.1).** Two
+> points R17.8.1 leaves open. Item 1 states Reloaded's behavior and the
+> reference's, which are the same; item 2 is guidance to an operator. No
+> existing sentence is changed.
+>
+> 1. *Where a token's window comes from.* A token that is activated
+>    together with its platform, or added later to a platform that is
+>    already enabled, takes `logs_block_range` from the platform's coins-file
+>    entry; the token's own entry is not read for it. Only the legacy
+>    single-coin activation of a token reads the token's own entry. Both
+>    implementations follow this split; for the reference it holds at the
+>    rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02 §2.15A. No
+>    activation-request field sets the window, in either.
+> 2. *A value for a node that limits its ranges.* For the same
+>    `logs_block_range`, the reference's payment-sent query and its one-shot
+>    search for a spend or a refund ask one block more per request than
+>    Reloaded does (chapter 39 R39.11.5A.5); its wait for a spend asks the
+>    same number of blocks as Reloaded (the status note of 2026-12-14 after
+>    R17.8.4). For a node that answers at most N blocks per request, a value
+>    of N therefore works for Reloaded but not for every request of the
+>    reference, which does not narrow a refused range. A value of N − 1
+>    works for both. The value is a request size only: no peer sees it.
+
 **R17.8.2. Shrinking on a range refusal.** When a window fails on every node
 with an answer that refuses its size, `W` shrinks and the window is retried at
 once. An answer refuses the size when its JSON-RPC error code is -32005, or
@@ -549,6 +572,47 @@ shrinking would hide that.
 > A log line is not peer-visible and no request to a node changes its form,
 > so no switch exists. Whether the reference handles such a node was not
 > checked. Detail: PR #594.
+
+> **Status note (2026-12-14, Reloaded-original, clean side; maintainer
+> decision of 2026-12-14).** By the note of 2026-12-11, a smaller range that
+> one node answered became `W` of the whole coin, so one node with a low
+> limit made every node of the coin search in small windows. A node that is
+> asked on its own now has a window of its own. Where this note differs
+> from the note of 2026-12-11, this note holds. No existing sentence is
+> changed.
+>
+> 1. *The window of a node.* For the reads that ask one node on its own,
+>    the block count of an answered smaller request (items 1 and 6 of the
+>    note of 2026-12-11) becomes the window of that node when it is below
+>    the window the node has. It does not change `W`. A node without a
+>    window of its own asks at most `W`.
+> 2. *Its bounds and its life.* The window of a node is never above `W`,
+>    never below 1 and never grows. It is kept in the coin's window state
+>    for the coin session, per node; a token shares it with its platform.
+> 3. *The next size.* Item 6 of the note of 2026-12-11 holds with the
+>    window of the node in the place of `W`: the node's next size is used
+>    while it is below the node's window, and an answered request that
+>    covered at least the next size makes its block count the window of the
+>    node.
+> 4. *`W` of the coin.* The failover path reduces `W` as R17.8.2 and item 1
+>    of the note of 2026-12-11 state. A reduced `W` is the upper bound of
+>    every node's window from then on.
+> 5. *The search of a node's record* (the status note of 2026-12-13 after
+>    R17.8.3a) cuts its windows by the window of the node it asks. The
+>    blocks a node has scanned, the low end and the progress text are as
+>    that note states them.
+> 6. *Log lines.* In the form of [chapter 35](35-evm-v2-activation-rpcs.md)
+>    R35.1.16: one WARN line when a node's window is reduced for the first
+>    time in the coin session, with the new window; a later reduction of
+>    the same node is logged at INFO. The lines of R17.8.2 about `W` are
+>    written for a change of `W` only.
+> 7. *Kept as it was.* What counts as a refusal of the size, the skip of a
+>    node that refuses a single block, the time bound of a read, the
+>    failover path and the form of every request.
+>
+> A log line is not peer-visible and no request to a node changes its form,
+> so no switch exists. The reference's behavior on this point was not
+> checked.
 
 **R17.8.3. The wait for a payment's spend.** While a node waits for one of its
 own V1 payments to be spent, it searches forward from a cursor.
@@ -686,6 +750,55 @@ has not been established.
 > disagree. The reference's wait for a payment's spend is still not established.
 > The pointer changes no rule of this section. It is a Spec Reader addition and
 > passed the KDF Dirty Gate with that subsection on 2026-11-22.
+
+> **Status note (2026-12-14, Spec Reader addition; reference fact,
+> informative).** The pointer of 2026-11-22 left the reference's wait for a
+> payment's spend open. It is established now, at the rows `v2.6.0-beta`
+> and `v3.0.0-beta` of chapter 02 §2.15A, with the same result at both. The
+> note changes no rule of this section and edits no sentence of it or of
+> the pointer.
+>
+> 1. *Windows.* The reference's wait for a spend (chapter 51 R87 item 1)
+>    asks for exactly `logs_block_range` blocks per request, both ends
+>    inclusive, in consecutive windows that neither overlap nor skip a
+>    block. That is the form of R17.8.1 with `W` fixed at the field's value.
+>    The value is the coin's, for a token as item 1 of the status note of
+>    2026-12-14 to R17.8.1 states; the default is 1,000.
+> 2. *Every poll from the start block.* Each poll searches again from the
+>    swap's start block of that coin up to the tip that poll read. Nothing
+>    scanned is carried from one poll to the next. The start block is the
+>    coin's block number read once when the swap starts and saved with the
+>    swap.
+> 3. *No narrowing.* Each request goes through the coin's ordinary node
+>    failover. A request that every node refuses, for its size or for any
+>    other reason, leaves the window size as it is. The reference never
+>    narrows a window and does not tell a refusal of the size from any other
+>    failure.
+> 4. *A refused window is asked again, past the deadline.* After such a
+>    failure the wait pauses for its poll interval and asks for the same
+>    window again. The wait's deadline does not end these repeats. A window
+>    that every node keeps refusing therefore keeps the wait running after
+>    its deadline, and the swap does not reach its refund path. R17.8.3
+>    keeps Reloaded out of this: its wait checks the deadline after every
+>    failed query.
+> 5. *No receipt in any spend or refund search.* None of the reference's
+>    searches for a V1 payment's spend or refund reads a transaction
+>    receipt: not the wait, not the one-shot search (chapter 51 R87 item 2),
+>    and not the payment-sent query (chapter 39 R39.11.5A.2). Their low end
+>    is always the swap's start block, so a node that cannot serve a receipt
+>    does not affect them. Among the reference's V1 swap reads of an EVM
+>    coin, receipts are read in the confirmation wait, which asks again at
+>    its poll interval after a failed receipt read, until its deadline.
+> 6. *Reloaded's receipt fallback lands on the same bound.* Reloaded raises
+>    the low end towards the payment's receipt block where a node gives one
+>    (R17.8.3, R17.8.3a, and item 3 of the status note of 2026-12-13). When
+>    a node's receipt read fails or returns no receipt, that node searches
+>    from the search's start block; this holds for a trusted node
+>    (`swap_evidence_node`) too (T17.8.17). That is the reference's bound, so
+>    a failed receipt read leaves Reloaded searching the range the reference
+>    searches.
+> 7. *No switch.* Nothing here changes the form of a request or anything a
+>    peer sees.
 
 ---
 
@@ -1131,6 +1244,20 @@ range again, and the node is reported with that kind of failure. A receipt
 that then names a lower block moves the low end down. When the state names
 the other event, the record starts anew.
 
+**T17.8.19. A window per node.** Two scripted nodes are asked on their own;
+one answers every range, the other refuses a range above 1,000 blocks and
+names that limit (the status note of 2026-12-14 after R17.8.2):
+- after a read of each, the first node still asks windows of `W` blocks and
+  the second asks 1,000; `W` is unchanged;
+- the window of a node only becomes smaller, and a later refusal that names
+  a lower limit lowers it again;
+- a `W` that the failover path reduced below a node's window is the bound
+  of that node's next read;
+- a token asks with the window its platform's node has;
+- the search of a node's record cuts its windows by that node's window;
+- the first reduction of a node writes one WARN line and a later one an
+  INFO line.
+
 ---
 
 ## 17.13 Out of scope / known limitations
@@ -1312,3 +1439,43 @@ The chapter relies on one baseline-state claim:
   corpus, from this repository's own code. The reference's behavior on this
   point was not checked. It takes no forbidden-class input, so chapter 01 R38
   is not engaged and no gate pass is required. No cleared sentence was edited.
+- *Spec Reader addition (2026-12-14) -- the status note of 2026-12-14 to
+  R17.8.1 and the status note of 2026-12-14 after R17.8.4.* Authored by the
+  KDF Spec Reader from the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+  §2.15A and from this repository's own code. The notes record behavior, a
+  coins-file field name and a Reloaded field name only; no private
+  implementation expression. They take forbidden-class input, so chapter 01
+  R38 is engaged and a KDF Dirty Gate pass is required. *Dirty Gate clearance:* submitted on 2026-12-14. Its
+  verdict and scope attestation are recorded in an entry added after this
+  one; this entry is not edited. No cleared sentence was edited.
+- *Dirty Gate clearance (2026-12-14) -- the two status notes of 2026-12-14
+  named in the entry above, and that entry.* The 81 lines added with them
+  **passed the KDF Dirty Gate** on 2026-12-14 (PASS, 0.02, no leaks, no
+  chapter 02 R13 findings), in a pass run by a context other than the one
+  that authored them (chapter 01 R41). Its record:
+  - *Extent.* The 81 added lines, compared against the rows `v2.6.0-beta`
+    and `v3.0.0-beta` of chapter 02 §2.15A. Covered at each row: the EVM
+    coin's V1 swap operations (the payment-sent query, the one-shot search
+    for a spend or a refund, the wait for a spend and the confirmation
+    wait), token and platform activation as far as the window field goes,
+    the shared event-search helper, the per-request node failover layer,
+    and the taker's read of the start block; about seven source units per
+    row. Not compared: two merges of 2021, which precede the baseline
+    anchor and are an allowed input class, and three reports of the
+    reference epoch that were not identified to the gate. That gap is left
+    visible here.
+  - *Method.* By reading, combined with a mechanical token search across
+    both rows and the forced-versus-free test on every code-shaped token.
+    `tools/clean_room_gate.py` was not run, because the added lines embed
+    no source-code block for its file test to measure.
+  - *Measure.* 0.02 on the chapter 01 R35 discretionary-expression basis.
+    The only matching token is the public coins-file field name, which is
+    dictated.
+- *Clean-side addition (2026-12-14, PR #631) -- the status note of
+  2026-12-14 after R17.8.2 and T17.8.19.* Reloaded-original. It records the
+  maintainer's decision of 2026-12-14 on the window of a node that is asked
+  on its own.
+  Written by a session that never read the forbidden corpus, from this
+  repository's own code. The reference's behavior on this point was not
+  checked. It takes no forbidden-class input, so chapter 01 R38 is not
+  engaged and no gate pass is required. No cleared sentence was edited.
