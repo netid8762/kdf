@@ -103,6 +103,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   The line the node logs at start says which resolver is used. Detail: PR #617; CRD ch.45 R45.6B.2 (status note of
   2026-12-13); [Network configuration](docs/NETWORK_CONFIG.md#dns-resolver).
 
+#### EVM coins and ERC20 tokens
+
+- **A transaction that one node accepted is looked for on the other nodes and sent to them again.** A send of an
+  EVM coin ends when the first node accepts the transaction, so the transaction could rest with that one node. The
+  coin now asks all its nodes for the transaction 15, 45 and 105 seconds after the acceptance. While nodes of fewer
+  than two hosts return it and it is in no block, the same signed bytes go to every node again; one INFO line says
+  so, and one WARN line when that is still the case after the third time. This applies to every swap send, the
+  taker fee and a token approval, on a coin whose node list names at least two hosts; TRON coins are not covered.
+  The send itself, its result and the swap step do not change, and nothing new is signed. Detail: PR #616; CRD
+  ch.35, status note of 2026-12-12 after R35.1.12.
+
 ### Fixed
 
 #### UTXO coins and Electrum
@@ -196,6 +207,35 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
   reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
+#### Swaps
+
+- **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
+  call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
+  saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
+  transaction and signs nothing. This holds for standard UTXO coins, BCH, QTUM and shielded coins in Light mode
+  (ARRR); the other coin families send their fee as before. The swap's events and the RPC answers are unchanged,
+  and the new field of the record is in no RPC answer. A saved fee that the network no longer takes ends the
+  swap at the fee step. Detail: PR #622; CRD ch.51 R27a.
+
+#### Shielded coins
+
+- **A changed sync start of a shielded coin waits while a swap of the coin is unfinished.** When a shielded coin in
+  Light mode (ARRR) is activated with a `sync_params` start that differs from the one its wallet was scanned from,
+  the node replaces the wallet database and scans again from the new start, and the coin is out of use for the
+  length of that scan. While a saved swap with the coin on either side is not finished, the node now keeps the
+  wallet as it is and goes on from its local state, as with `skip_sync_params`. The log says so in one warning with
+  the requested start, the start kept and the number of unfinished swaps, and `first_sync_block` in the activation
+  result reports the request in `requested` and the start kept in `actual`. The new start applies at the first
+  activation that asks for it while no swap of the coin is unfinished; the node does not remember the request.
+  There is no new field and no new error. Detail: PR #621; CRD ch.39 R39.8.0be.
+- **The node's record of its own shielded payments is kept when the wallet database is rebuilt.** A swap that
+  resumes asks the coin whether its payment was already sent, and a shielded coin answers first from the wallet's
+  record of its own sends. That record was part of the wallet database and went with it when the database was
+  replaced: for a changed sync start, after a chain divergence, or for a stale empty checkpoint. After such a
+  rebuild the record could not answer for a payment that was broadcast and not mined yet. The sent transaction is
+  now also kept in the coin's address-record file, which no rebuild replaces, until its expiry height has passed.
+  It is read even when the wallet database itself cannot be read. Detail: PR #621; CRD ch.39 R39.11.26a.
+
 ### Tests
 
 - **The local `geth --dev` test harness no longer fails or hangs when tests run in parallel.** The harness picked
@@ -204,6 +244,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the node on the port is the one it started, takes a new port when it is not, and bounds every call. In 20
   parallel runs next to tests that open many ports, the geth-based tests hung or failed in 9 runs before and in
   none after. The harness has its own tests now; the `evm-geth-tests` job runs them. Test support code only.
+- **Five QRC20 swap-evidence tests and one shielded-coin test no longer fail on a heavily loaded host.** The QRC20
+  tests set a test server's error answer after the token was activated; when the first probe came before it, the
+  server answered it, and the test waited for a failure that could not come any more. The error answer is now in
+  place before the activation. The shielded-coin note-lock test gave a waiting send 300 seconds to build its
+  proof, which a heavily loaded host exceeds; that limit only bounds the wait and is now one hour. What the tests
+  check is the same. No production code changes.
 - **Unit tests that no CI job ran now run in CI.** Most test jobs select their tests by name, so a test whose name
   matched no job's filter ran nowhere: 744 of the 1,724 library tests of `mm2_main`, 115 of the 122 tests of the
   peer-to-peer crate, and the tests of 38 smaller crates. Three new jobs are catch-alls, so a new test runs in CI
@@ -225,6 +271,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   refund deadline on the wall clock, which a busy host could miss. The refund step's two deadline checks that read
   the wall clock now read the clock the step is given, which is the wall clock in production, so behavior does not
   change; the tests drive a test clock and check exact counts.
+- **Electrum pool tests no longer assume how fast the host is.** Tests of the Electrum connection pool failed now
+  and then on a loaded host: a fixed pause stood for "the other task has finished", an elapsed time had to fall
+  between two bounds 100 ms apart, or a reply delay stood for the order in which servers answer. Twenty tests now
+  hold a test server's connection or answer until the test lets it go, wait for the state they look at, or check
+  that the thing that must not be waited for is still pending; what they check is the same. A test server that is
+  switched off now keeps its port without a moment in which another test could be given it. With two copies of the
+  module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
+  still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
 
 ### Plans touched
 
@@ -233,6 +287,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`0.6.0-crd-parity-gaps`](docs/plans/0.6.0-crd-parity-gaps.md) — item A-3a built, in PR #602.
 - [`p2p-dialing-and-discovery`](docs/plans/p2p-dialing-and-discovery.md) — item P5: the default resolver is
   the system resolver, in PR #617.
+- [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — new, planning (0.6.0): the EVM
+  transaction after a send, the recovery record for the other coin families and one rule for the EVM nonce reads,
+  built in parts; part 1 built, in PR #616.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
