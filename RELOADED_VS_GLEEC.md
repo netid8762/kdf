@@ -308,7 +308,8 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   that sends no new block for three block times or ten minutes while another does, is tried after
   the others for reads and broadcasts, and logged once per change of state; a confirmation wait
   polls one up-to-date server and moves on only when a request to it fails, when it falls out of
-  date, or when it answers the transaction request with an error three times in a row. The read-only
+  date, when it answers the transaction request with an error three times in a row, or when the node
+  no longer keeps it connected while it keeps an up-to-date one. The read-only
   request `electrum_servers` shows the servers' state. GLEEC KDF ranks by the list position and has
   none of this, so a lagging server keeps answering there. No peer observes it. To get GLEEC KDF's
   routing, set `electrum_tip_checks` to `false` (see the settings list below). Servers that disagree
@@ -792,9 +793,11 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   its failures in a row and every 60 seconds after that, counts a connection as working once it has been open for
   30 seconds, and from the third failure on logs one warning in place of the lines of each attempt. The rule the
   CRD binds for GLEEC KDF repeats the attempt on every server after about one second for as long as the coin has
-  too few connected servers. Requests still try every server at once. Only how often a node connects its own
-  servers, and its log, change, so there is no switch. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.38 (status note of
-  2026-12-12 before R38.6.4g).
+  too few connected servers. Requests still try every server at once. A connection that KDF Reloaded opens for
+  one request and closes again does not set its server aside; under the rule the CRD binds for GLEEC KDF the
+  server is then left out of the regular checks for 20 seconds. Only how often a node connects its own
+  servers, and its log, change, so there is no switch. Row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md); CRD ch.38 (status notes of
+  2026-12-12 and 2026-12-14 before R38.6.4g).
 - **A shielded coin's `lightwalletd` endpoints are named and suspended on failure.** The endpoint that
   rejected a broadcast is named (host-only) in the error and the log; an endpoint that fails at
   transport level is suspended for 20 s, doubling up to 12 hours, and endpoints that are not
@@ -1061,6 +1064,25 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   so no switch exists. Detail: PR #625; CRD ch.51 §51.6M (R140 to R146); ch.35, status note of 2026-12-13 after
   R35.1.12.
 
+- **The nonce of an EVM transaction is the one the nodes agree on, every signing site reads it the same way, and
+  the wait after an accepted send has an end.** Both projects ask every node of the coin for the pending nonce of
+  the sending address; GLEEC KDF takes the highest answer, and after a node accepted the transaction it asks again
+  every second, with no upper bound, until a node reports a higher nonce (CRD ch.35 R35.1.12 steps 1 and 3). In
+  KDF Reloaded, when nodes of two or more hosts report the same value, the highest such value is the nonce, and a
+  node that reports more is named in a WARN line and left out of that read; when no two hosts agree, the highest
+  answer is taken, except that after an accepted transaction of the node one host alone moves the nonce to
+  the next one only. A coin with a trusted node for swap evidence reads the nonce from that node only and fails
+  the read while it does not answer. `withdraw`, the NFT withdraw and
+  the raw-transaction signer use that read too, with the wait on an answer that does not yet show the last
+  accepted transaction (CRD ch.35 R35.1.12A). The lock that orders the
+  signing is held per chain and address. The wait after an accepted send ends 30 seconds after the acceptance,
+  where a read that is under way is finished first, with a WARN line, and the transaction is reported as sent.
+  Before a nonce is taken again because the nodes do not count the last accepted transaction, every node is
+  asked for that transaction: when one returns it the next nonce is taken, and when too few answer the send ends
+  with an error and signs nothing. These are Reloaded additions;
+  nothing else of GLEEC KDF was checked for them. A peer sees none of it, so no switch exists. Detail: PR #633;
+  CRD ch.35, status note of 2026-12-14 after T35.41.
+
 - **An EVM node that refuses `eth_getLogs` for a single block is skipped for log reads, and the log window shrinks
   only to a size a node answered.** KDF Reloaded makes the window of its event searches (`logs_block_range`)
   smaller when a node refuses a range as too large, and only once the node answers the smaller range. A node
@@ -1088,6 +1110,14 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   of the coin is narrowed by the read through the node failover only. This is a Reloaded addition to a Reloaded
   read; GLEEC KDF's behavior on this point was not checked. No request changes its form and no peer sees it, so no
   switch exists. Detail: PR #631; CRD ch.17, status note of 2026-12-14 after R17.8.2.
+
+- **A UTXO coin spends confirmed outputs first.** KDF Reloaded offers a send's inputs in this order: confirmed
+  outputs, then outputs whose state the server does not tell, then unconfirmed ones, each group by ascending value.
+  An unconfirmed output is spent only when the confirmed ones do not cover the amount and the fee. KDF Reloaded used
+  to order the inputs by value only, as its baseline did. The CRD names a canonical input order for GLEEC KDF (ch.38
+  R38.5B.4) but records no preference for confirmed outputs. The answers of `fetch_utxos` and `consolidate_utxos`
+  stay in value order. A peer sees only which outputs a payment spends, which it does not check, so no switch
+  exists. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
 
 ### Removed / disabled in KDF Reloaded
 
