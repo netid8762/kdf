@@ -22,6 +22,7 @@
 pub mod bch;
 pub mod bch_and_slp_tx_history;
 mod bchd_grpc;
+#[path = "utxo/chain_room.rs"] pub mod chain_room;
 #[allow(clippy::all, dead_code)]
 #[rustfmt::skip]
 #[path = "utxo/pb.rs"]
@@ -74,7 +75,7 @@ pub use keys::{Address, AddressFormat as UtxoAddressFormat, AddressHashEnum, Key
                Type as ScriptType};
 #[cfg(not(target_arch = "wasm32"))]
 use lightning_invoice::Currency as LightningCurrency;
-use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use mm2_core::mm_ctx::MmArc;
 use mm2_err_handle::prelude::*;
 use mm2_metrics::MetricsArc;
@@ -479,6 +480,8 @@ pub struct RecentlySpentOutPoints {
     /// bytes the withdraw returned. They are not consulted by [`Self::replace_spent_outputs_with_cache`].
     pending_withdraws: HashMap<H256, PendingWithdraw>,
     pending_withdraw_seq: u64,
+    /// What the coin knows of the wallet's chain of unconfirmed transactions (`chain_room`).
+    chain: chain_room::ChainKnowledge,
 }
 
 impl RecentlySpentOutPoints {
@@ -489,6 +492,7 @@ impl RecentlySpentOutPoints {
             for_script_pubkey,
             pending_withdraws: HashMap::new(),
             pending_withdraw_seq: 0,
+            chain: Default::default(),
         }
     }
 
@@ -563,6 +567,7 @@ impl RecentlySpentOutPoints {
     }
 
     pub fn add_spent(&mut self, inputs: Vec<UnspentInfo>, spend_tx_hash: H256, outputs: Vec<TransactionOutput>) {
+        self.note_own_send();
         let inputs: HashSet<_> = inputs.into_iter().map(From::from).collect();
         let to_replace: HashSet<_> = outputs
             .iter()
@@ -778,6 +783,10 @@ pub struct UtxoCoinConf {
     /// The switch `min_fee_retry` and the raised rate kept after an accepted retry (CRD ch.38 R38.6.6o
     /// items 8 and 9).
     pub min_fee_retry: min_fee_retry::MinFeeRetry,
+    /// The optional `unconfirmed_chain_limit` key: the node's limit of unconfirmed transactions in one chain,
+    /// [`chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT`] when the key is absent, `0` for no limit (no check of the
+    /// room of the wallet's chain of unconfirmed transactions, no measurement).
+    pub unconfirmed_chain_limit: u32,
 }
 
 #[derive(Debug)]
@@ -819,6 +828,9 @@ pub struct UtxoCoinFields {
     /// `true` when [`Self::recently_spent_outpoints`] is the shared record of the QTUM family. Its lock then replaces
     /// [`UTXO_LOCK`] for the builds of this coin (D38.6.4Q.4 status note, item 4).
     pub spent_record_is_shared: bool,
+    /// The places reserved by running swaps in the wallet's chain of unconfirmed transactions (`chain_room`). QTUM
+    /// and its QRC20 tokens share it as they share [`Self::recently_spent_outpoints`].
+    pub chain_places: Arc<chain_room::ChainPlaces>,
     pub tx_hash_algo: TxHashAlgo,
     /// The flag determines whether to use mature unspent outputs *only* to generate transactions.
     /// https://github.com/KomodoPlatform/atomicDEX-API/issues/1181
@@ -1178,6 +1190,12 @@ pub trait UtxoCommonOps:
     fn address_from_extended_pubkey(&self, extended_pubkey: &Secp256k1ExtendedPublicKey) -> Address {
         let pubkey = Public::Compressed(H264::from(extended_pubkey.public_key().serialize()));
         self.address_from_pubkey(&pubkey)
+    }
+
+    /// The coins whose places this coin's ledger of chain places holds (`chain_room::LedgerScope`): a coin of its
+    /// own unless the coin says otherwise.
+    fn chain_ledger_scope(&self) -> chain_room::LedgerScope {
+        chain_room::LedgerScope::coin(&self.as_ref().conf.ticker)
     }
 }
 
@@ -2453,7 +2471,7 @@ where
 /// by V2 swap wallet-funded HTLC creation so HD/Trezor activation does not fall
 /// back to the Iguana address/keypair path.
 ///
-/// A broadcast the backend refuses for a fee below the node's minimum is repeated once at a raised rate
+/// A broadcast the backend refuses for a fee below the node's minimum is repeated at a raised rate
 /// (CRD ch.38 R38.6.6o). The unspents and the guard of the first attempt are used again: the refused transaction
 /// spent nothing.
 async fn generate_and_send_tx_from_sender<T>(
@@ -2485,8 +2503,9 @@ where
 /// transaction is handed to `save` before its broadcast, and a save that fails broadcasts nothing; the broadcast
 /// then counts an "already known" answer as sent and, after any other error, asks the backend once more whether it
 /// shows the transaction. The retry at a raised rate after a refusal for a fee below the node's minimum hands its
-/// own transaction to `save` before its broadcast, so the record holds the bytes about to be broadcast; it spends
-/// the inputs of the refused one, and the two cannot both be mined.
+/// own transaction to `save` before its broadcast, so the record holds the bytes about to be broadcast. The inputs
+/// of every version are taken from the same list in the same order, so each spends the first input of all the earlier
+/// ones, and no two of them can both be mined.
 ///
 /// The guard of the recently spent outputs is held from the listing to the entry of the accepted transaction, so no
 /// other send of the coin selects the same inputs meanwhile.
@@ -2507,6 +2526,10 @@ where
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         true,
+        InputCheck::Wallet {
+            address: &sender.address,
+            recently_spent: &recently_spent,
+        },
         |rate| {
             futures::FutureExt::map(
                 build_and_sign_from_sender(
@@ -2776,7 +2799,7 @@ where
 }
 
 /// As [`generate_and_send_tx`], and a broadcast the backend refuses for a fee below the node's minimum is repeated
-/// once at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
+/// at a raised rate (CRD ch.38 R38.6.6o). The SLP token sends use [`generate_and_send_tx`], which the rule
 /// does not cover.
 async fn generate_and_send_tx_with_min_fee_retry<T>(
     coin: &T,
@@ -2821,6 +2844,10 @@ where
     let (signed, spent_unspents) = send_with_min_fee_retry(
         coin.as_ref(),
         min_fee_retry,
+        InputCheck::Wallet {
+            address: my_address,
+            recently_spent: &recently_spent,
+        },
         |rate| {
             futures::FutureExt::map(
                 build_and_sign_iguana(

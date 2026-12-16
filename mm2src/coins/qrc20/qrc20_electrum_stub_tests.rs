@@ -15,7 +15,7 @@
 use super::*;
 use crate::utxo::qtum::{QtumBasedCoin, QtumCoin, QtumDelegationOps, QtumDelegationRequest};
 use crate::utxo::rpc_clients::electrum_stub_server::StubServer;
-use crate::utxo::rpc_clients::with_call_budget;
+use crate::utxo::rpc_clients::{with_call_budget, ElectrumClient};
 use crate::utxo::UtxoCoinFields;
 use crate::{disable_coin, disable_platform_with_dependents, lp_coinfind, lp_coininit, CoinsContext, MmCoinEnum,
             StakingInfosDetails, WithdrawRequest};
@@ -23,6 +23,7 @@ use chain::{OutPoint, TransactionInput};
 use common::block_on;
 use crypto::CryptoCtx;
 use mm2_core::mm_ctx::MmCtxBuilder;
+use mocktopus::mocking::{MockResult, Mockable};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
 use std::time::Duration;
@@ -2676,6 +2677,51 @@ fn t38_6_6o_6_a_contract_call_refused_once_is_sent_again_with_the_per_kilobyte_p
     });
 }
 
+/// CRD ch.38 R38.6.6o item 7a: a contract call refused twice with the text `insufficient fee` alone is sent at both
+/// steps, the gas part unchanged; one whose input the server no longer lists is not sent again.
+#[test]
+fn a_contract_call_refused_without_a_minimum_is_sent_again_in_two_steps_while_its_input_is_unspent() {
+    block_on(async {
+        let _serial = LOCK_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let env = family_env();
+        let server = family_stub().await;
+        let qtum = init_qtum(&env, &[&server]).await;
+        let token = init_token_named(&env, TICKER, &[&server], false).await;
+        fund(&server, &script_of(qtum.as_ref()), 92, &[1_000_000_000]);
+        let gas = 100_000u64 * 40;
+        let call = || {
+            token
+                .transfer_output(H160::from([0x11; 20]), U256::from(1u64), 100_000, 40)
+                .unwrap()
+        };
+        // The second listing, the check of the first send, is empty; the others are served by the stub.
+        let listings = Arc::new(AtomicUsize::new(0));
+        let seen = listings.clone();
+        ElectrumClient::list_unspent_with_p2pk.mock_safe(move |client, address, p2pk_script| {
+            match seen.fetch_add(1, AtomicOrdering::SeqCst) {
+                1 => MockResult::Return(Box::new(futures01::future::ok(Vec::new()))),
+                _ => MockResult::Continue((client, address, p2pk_script)),
+            }
+        });
+        server.set_error_times(BROADCAST, "66: insufficient fee", 1);
+        token.send_contract_calls(vec![call()]).await.unwrap_err();
+        assert_eq!(broadcast_txs(&server).len(), 1, "the input is gone");
+        assert_eq!(listings.load(AtomicOrdering::SeqCst), 2, "the check asked the server");
+
+        server.set_error_times(BROADCAST, "66: insufficient fee", 2);
+        token.send_contract_calls(vec![call()]).await.unwrap();
+
+        let txs = broadcast_txs(&server).split_off(1);
+        assert_eq!(txs.len(), 3, "exactly three broadcasts");
+        let per_kilobyte_part =
+            |tx: &UtxoTx| 1_000_000_000 - tx.outputs.iter().map(|output| output.value).sum::<u64>() - gas;
+        let paid: Vec<u64> = txs.iter().map(per_kilobyte_part).collect();
+        assert!(paid[0] < 1_000 && paid[1] >= 1_000 && paid[1] < paid[2], "{paid:?}");
+        // Floors aside, the last one is at ten times the rate of the first.
+        assert_eq!(paid[2] / 10, paid[0], "{paid:?}");
+    });
+}
+
 /// Items 3 and 4: the withdraw of a token and a delegation of QTUM note a pending entry; the broadcast of exactly
 /// their bytes through `send_raw_tx` of either coin is promoted into the one record. A refused broadcast promotes
 /// nothing. Two withdraws built before either is broadcast select the same input; the second one's broadcast is
@@ -4143,8 +4189,10 @@ fn t38_6_4q_1_a_pass_sends_nothing_for_a_subscription_placed_over_the_current_se
 /// then fails. The owner stays remembered, because the server holds the subscription: a later request of the owner
 /// sends nothing, and the key goes on being placed again after reconnects.
 ///
-/// The request's answer, an error, is decided when the stub receives the request and is delivered 5 s later; the
-/// pass has that long to place the key, and it needs a few milliseconds.
+/// The stub answers the first request, and only that one, with an error, and holds the answer back until the pass has
+/// placed the key. The pool gives up a request without an answer after 18 s here (20 s at most, and no more than a
+/// third of what the call budget of 60 s leaves after its reserve); the wait for the pass ends before that, so that a
+/// pass that does not come is named as such.
 #[test]
 fn t38_6_4q_1_a_failed_first_request_keeps_its_owner_when_a_pass_placed_the_key_over_the_current_session() {
     block_on(async {
@@ -4155,21 +4203,19 @@ fn t38_6_4q_1_a_failed_first_request_keeps_its_owner_when_a_pass_placed_the_key_
         let client = electrum_client_of(&token);
         let owner = token.utxo.electrum_owner;
 
-        a.set_error(SCRIPTHASH_SUBSCRIBE, "stub subscribe error");
-        a.set_reply_delay(SCRIPTHASH_SUBSCRIBE, Duration::from_secs(5));
+        a.set_error_times(SCRIPTHASH_SUBSCRIBE, "stub subscribe error", 1);
+        let held = a.hold_next_reply(SCRIPTHASH_SUBSCRIBE);
         let request = client.subscribe_scripthash(owner, "d8d2".to_owned());
         let session_change = async {
             wait_until("the request to be sent", 10., || a.requests(SCRIPTHASH_SUBSCRIBE) == 1).await;
-            // What the first server answers from now on: a result, at once.
-            a.clear_error(SCRIPTHASH_SUBSCRIBE);
-            a.set_reply_delay(SCRIPTHASH_SUBSCRIBE, Duration::ZERO);
             // The second server's connection drops: a new session epoch, and a pass, while the request waits.
             b.kill_connections();
-            wait_until("the pass to place the key", 60., || {
+            wait_until("the pass to place the key", 15., || {
                 client.script_hash_placed_in_this_session("d8d2")
             })
             .await;
             assert_eq!(a.requests(SCRIPTHASH_SUBSCRIBE), 2);
+            held.release();
         };
         let (outcome, ()) = futures::join!(request, session_change);
         let error = outcome.unwrap_err();
@@ -4214,18 +4260,20 @@ async fn failed_request_after_a_skipping_pass_script_hash(new_owner: bool) {
     })
     .await;
 
-    // R is in flight (and will fail with the error answer decided now) while the pool's repeat comes round.
-    server.set_reply_delay(SCRIPTHASH_SUBSCRIBE, Duration::from_millis(2_500));
+    // R is in flight while the pool's repeat comes round. It alone will fail; its answer is held back until then.
+    server.clear_error(SCRIPTHASH_SUBSCRIBE);
+    server.set_error_times(SCRIPTHASH_SUBSCRIBE, "stub subscribe error", 1);
+    let held = server.hold_next_reply(SCRIPTHASH_SUBSCRIBE);
     let request = client.subscribe_scripthash(requester, "a6a1".to_owned());
     let watcher = async {
         wait_until("R to be sent", 10., || server.requests(SCRIPTHASH_SUBSCRIBE) == 3).await;
         // A pass comes round while R is in flight: it skips the key (and marks the skip) and sends nothing.
         assert!(client.resubscribe_watched_scripthashes().await);
         assert_eq!(server.requests(SCRIPTHASH_SUBSCRIBE), 3);
-        server.clear_error(SCRIPTHASH_SUBSCRIBE);
         // The pool's own repeat runs while R is in flight and sends nothing either.
         Timer::sleep(1.6).await;
         assert_eq!(server.requests(SCRIPTHASH_SUBSCRIBE), 3);
+        held.release();
     };
     let (outcome, ()) = futures::join!(request, watcher);
     assert!(outcome.is_err());
@@ -4284,17 +4332,19 @@ async fn failed_request_after_a_skipping_pass_contract_event(new_owner: bool, pa
     wait_until("the failing placement", 10., || server.requests(EVENT_SUBSCRIBE) == 2).await;
     Timer::sleep(1.).await;
 
-    // R is in flight and will fail with the error answer decided now.
-    server.set_reply_delay(EVENT_SUBSCRIBE, Duration::from_millis(1_500));
+    // R is in flight and will fail, alone when `pass_succeeds`; its answer is held back until the pass has gone by.
+    if pass_succeeds {
+        server.clear_error(EVENT_SUBSCRIBE);
+        server.set_error_times(EVENT_SUBSCRIBE, "stub subscribe error", 1);
+    }
+    let held = server.hold_next_reply(EVENT_SUBSCRIBE);
     let request = subscribe(requester);
     let watcher = async {
         wait_until("R to be sent", 10., || server.requests(EVENT_SUBSCRIBE) == 3).await;
         // A pass is asked for while R is in flight: it skips the subscription (and marks the skip), sending nothing.
         client.resubscribe_watched_contract_events().await;
         assert_eq!(server.requests(EVENT_SUBSCRIBE), 3);
-        if pass_succeeds {
-            server.clear_error(EVENT_SUBSCRIBE);
-        }
+        held.release();
     };
     let (outcome, ()) = futures::join!(request, watcher);
     assert!(outcome.is_err());
@@ -4307,7 +4357,6 @@ async fn failed_request_after_a_skipping_pass_contract_event(new_owner: bool, pa
     assert_eq!(server.requests(EVENT_SUBSCRIBE), 4, "asked once, not repeated");
     assert_eq!(client.contract_event_subscriptions(), 1);
     if pass_succeeds {
-        server.set_reply_delay(EVENT_SUBSCRIBE, Duration::ZERO);
         subscribe(owner_a).await.unwrap();
         assert_eq!(server.requests(EVENT_SUBSCRIBE), 4, "placed over this session");
     }

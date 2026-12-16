@@ -448,6 +448,27 @@ impl MmCoin for TestCoin {
 
     async fn swap_evidence_ready_for_pause(&self) -> Result<(), String> { self.swap_evidence_ready().await }
 
+    /// A test double has room in its chain of unconfirmed transactions; a test that needs another answer mocks this.
+    async fn unconfirmed_chain_room(&self, _request: crate::ChainRoomRequest) -> Result<(), crate::ChainRoomRefusal> {
+        Ok(())
+    }
+
+    async fn unconfirmed_chain_rooms(
+        &self,
+        asks: Vec<crate::ChainRoomAsk>,
+        _locked: BigDecimal,
+    ) -> crate::ChainRoomJudgement {
+        crate::ChainRoomJudgement::room_for_all(asks.len())
+    }
+
+    async fn unconfirmed_chain_changed(&self, _last: crate::ChainRoomState) -> bool { false }
+
+    fn reserve_chain_places(&self, _uuid: crate::SwapKey, _places: u32) {}
+
+    fn release_chain_place(&self, _uuid: &crate::SwapKey) {}
+
+    fn release_chain_places(&self, _uuid: &crate::SwapKey) {}
+
     fn get_raw_transaction(&self, _req: RawTransactionRequest) -> RawTransactionFut { unimplemented!() }
 
     fn withdraw(&self, req: WithdrawRequest) -> WithdrawFut { unimplemented!() }

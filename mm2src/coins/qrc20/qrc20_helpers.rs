@@ -1,7 +1,7 @@
 // qrc20_helpers — Constructor, builder, internal methods, and UTXO trait implementations.
 
 use super::*;
-use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, SendRate};
+use crate::utxo::min_fee_retry::{send_with_min_fee_retry, BuildFailure, BuiltSend, InputCheck, SendRate};
 use crate::utxo::rpc_clients::UnspentConfirmation;
 
 pub(crate) struct Qrc20CoinBuilder<'a> {
@@ -47,6 +47,9 @@ impl<'a> UtxoCoinBuilderCommonOps for Qrc20CoinBuilder<'a> {
     fn ticker(&self) -> &str { self.ticker }
 
     fn shared_electrum_platform(&self) -> Option<&str> { Some(self.platform.as_str()) }
+
+    /// A token's sends are QTUM transactions: the chain is the platform's, and so is its limit.
+    fn chain_limit_conf(&self) -> Option<Json> { Some(crate::coin_conf(self.ctx, &self.platform)) }
 
     async fn decimals(&self, rpc_client: &UtxoRpcClientEnum) -> UtxoCoinBuildResult<u8> {
         if let Some(d) = self.conf()["decimals"].as_u64() {
@@ -181,7 +184,7 @@ impl Qrc20Coin {
     /// broadcast and the entry (CRD ch.38 D38.6.4Q.4 status note, items 3 and 4). A broadcast the backend refused
     /// enters nothing. The process-wide `UTXO_LOCK` is not taken.
     ///
-    /// A broadcast the backend refuses for a fee below the node's minimum is repeated once with the
+    /// A broadcast the backend refuses for a fee below the node's minimum is repeated with the
     /// per-kilobyte part of the fee at a raised rate; the gas part is unchanged (CRD ch.38 R38.6.6o). The unspents
     /// and the guard of the first attempt are used again.
     pub async fn send_contract_calls(
@@ -192,9 +195,18 @@ impl Qrc20Coin {
             .qrc20_unspents()
             .await
             .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
+        let my_address = self
+            .utxo
+            .derivation_method
+            .iguana_or_err()
+            .map_err(|e| TransactionErr::Plain(ERRL!("{}", e)))?;
         let (signed, spent) = send_with_min_fee_retry(
             &self.utxo,
             true,
+            InputCheck::Wallet {
+                address: my_address,
+                recently_spent: &recently_spent,
+            },
             |rate| {
                 let (unspents, outputs) = (unspents.clone(), outputs.clone());
                 async move {
@@ -226,18 +238,19 @@ impl Qrc20Coin {
 
     /// Generate Qtum UTXO transaction with contract calls.
     ///
-    /// Returns the guard of the shared recently-spent record that the listing took. The caller holds it for as long
-    /// as the transaction is not yet entered: through the broadcast and the entry for a send, through the pending
-    /// entry for a withdraw.
+    /// Returns the listed unspents the transaction was built from, and the guard of the shared recently-spent record
+    /// that the listing took. The caller holds it for as long as the transaction is not yet entered: through the
+    /// broadcast and the entry for a send, through the pending entry for a withdraw.
     pub(crate) async fn generate_qrc20_transaction(
         &self,
         contract_outputs: Vec<ContractCallOutput>,
-    ) -> Result<(GenerateQrc20TxResult, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>> {
+    ) -> Result<(GenerateQrc20TxResult, Vec<UnspentInfo>, RecentlySpentOutPointsGuard<'_>), MmError<Qrc20GenTxError>>
+    {
         let (unspents, recently_spent) = self.qrc20_unspents().await?;
         let (generated, _) = self
-            .build_qrc20_transaction(unspents, contract_outputs, SendRate::First { kept_rate: None })
+            .build_qrc20_transaction(unspents.clone(), contract_outputs, SendRate::First { kept_rate: None })
             .await?;
-        Ok((generated, recently_spent))
+        Ok((generated, unspents, recently_spent))
     }
 
     /// The unspents of the coin's address in spending order (confirmed first, then not known, then unconfirmed;
@@ -405,6 +418,13 @@ impl GetUtxoListOps for Qrc20Coin {
 impl UtxoCommonOps for Qrc20Coin {
     async fn get_htlc_spend_fee(&self, tx_size: u64) -> UtxoRpcResult<u64> {
         utxo_common::get_htlc_spend_fee(self, tx_size).await
+    }
+
+    /// The tokens of one platform share one ledger. Whether QTUM shares it too depends on the address QTUM is
+    /// activated on, which the token does not know: a token's check counts QTUM's own start-up entries and leaves them
+    /// for QTUM's check to take.
+    fn chain_ledger_scope(&self) -> crate::utxo::chain_room::LedgerScope {
+        crate::utxo::chain_room::LedgerScope::token(&self.utxo.conf.ticker, &self.platform, false)
     }
 
     fn addresses_from_script(&self, script: &Script) -> Result<Vec<UtxoAddress>, String> {

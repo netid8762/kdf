@@ -215,6 +215,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             header_layout_fallback_logged: Default::default(),
             header_time_only_logged: Default::default(),
             min_fee_retry: crate::utxo::min_fee_retry::MinFeeRetry::new(true),
+            unconfirmed_chain_limit: crate::utxo::chain_room::DEFAULT_UNCONFIRMED_CHAIN_LIMIT,
         },
         decimals: TEST_COIN_DECIMALS,
         dust_amount: UTXO_DUST_AMOUNT,
@@ -229,6 +230,7 @@ pub(crate) fn utxo_coin_fields_for_test(
         block_headers_storage: None,
         recently_spent_outpoints: Arc::new(AsyncMutex::new(RecentlySpentOutPoints::new(my_script_pubkey))),
         spent_record_is_shared: false,
+        chain_places: Default::default(),
         tx_hash_algo: TxHashAlgo::DSHA256,
         check_utxo_maturity: false,
         swap_evidence: crate::SwapEvidencePolicy::NotAdopted,
@@ -11326,7 +11328,7 @@ mod hd_coin_swap_key_tests {
         }
     }
 
-    fn at_address(address_id: u32) -> PathToAddress {
+    pub(super) fn at_address(address_id: u32) -> PathToAddress {
         PathToAddress {
             account_id: 0,
             chain: Bip44Chain::External,
@@ -11335,7 +11337,7 @@ mod hd_coin_swap_key_tests {
     }
 
     /// The key at `m/44'/141'/0'/0/<address_id>` of the test wallet, derived by path.
-    fn key_at(address_id: u32) -> KeyPair {
+    pub(super) fn key_at(address_id: u32) -> KeyPair {
         let path = DerivationPath::from_str(&format!("m/44'/141'/0'/0/{}", address_id)).unwrap();
         let secret = global_hd().derive_secp256k1_secret(&path).unwrap();
         key_pair_from_secret(secret.as_slice()).unwrap()
@@ -11353,7 +11355,7 @@ mod hd_coin_swap_key_tests {
 
     /// The fields of a coin activated through the HD route at `path_to_address`, built the way the builder
     /// builds them: the activated key is the key at the path, derived from the same wallet.
-    fn hd_fields_at(path_to_address: PathToAddress) -> UtxoCoinFields {
+    pub(super) fn hd_fields_at(path_to_address: PathToAddress) -> UtxoCoinFields {
         let client = native_client_for_test();
         let mut fields = utxo_coin_fields_for_test(UtxoRpcClientEnum::Native(client), None, false);
         let global_hd = global_hd();
@@ -11368,7 +11370,7 @@ mod hd_coin_swap_key_tests {
         fields
     }
 
-    fn address_of(fields: &UtxoCoinFields, key: &KeyPair) -> Address {
+    pub(super) fn address_of(fields: &UtxoCoinFields, key: &KeyPair) -> Address {
         address_from_pubkey(
             key.public(),
             fields.conf.pub_addr_prefix,

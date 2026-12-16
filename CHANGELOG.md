@@ -11,6 +11,19 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
+  coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
+  "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
+  the Komodo family, whose nodes (the Komodo daemon, Bitcoin Cash Node) have no such limit, a withdraw is refused
+  once 23 of the wallet's transactions are waiting for a block, a new maker swap likewise, and a new taker swap once
+  22 are, when no other swap of the coin is running.
+  - *What to do:* set `unconfirmed_chain_limit` in the coin's entry of the coins file to a higher value, or to `0` to
+    turn the check off, for a coin whose nodes allow longer chains. Detail: PR #636.
+- **A withdraw is refused when it would take a place a running swap needs.** A UTXO withdraw counts the places that
+  running swaps of the coin have reserved for their own sends, and is refused with "<ticker>: too many of this
+  wallet's transactions are waiting for a block (<n> of <limit>); wait for the next block and try again" when it
+  would leave them no room. This also applies to `withdraw` with `max`.
+  - *What to do:* wait for the next block, or until the running swaps have sent their payments. Detail: PR #636.
 - **`my_swap_recovery_status` gives the bytes of a claim transaction only on request.** Since 0.5.2 the answer held
   `tx_hex` of every transaction in `attempts` and in `recorded_by_swap`. From this release an entry or an item of a
   claim (`"action": "SpentOtherPayment"`) has its `tx_hash` and an empty `tx_hex`, and so has each item of the
@@ -259,6 +272,32 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   estimates, QRC20 and QTUM delegation sends, Lightning channel opens and UTXO merges; a withdraw with `max` still
   spends everything. The answers of `fetch_utxos` and the `consolidated_utxos` list of `consolidate_utxos` stay in
   value order. Detail: PR #635; CRD ch.38, status note of 2026-12-15 after R38.5B.4.
+- **A UTXO swap starts only when the wallet's chain of unconfirmed transactions has room for it.** Nodes derived
+  from Bitcoin Core refuse a transaction with more than 25 unconfirmed transactions in its chain. A swap could start,
+  the taker could pay its fee, and then a payment was refused and the swap ended, with the fee lost. Now a coin
+  counts the unconfirmed transactions behind the outputs a send would spend, the places running swaps have reserved,
+  and the sends of the new swap (a taker 2, a maker 1, one more on QTUM for a QRC20 swap), and keeps two places free.
+  Without room, `buy` and `sell` are refused with the text above, a maker declines a request without an answer, and
+  a taker swap ends before its fee. A withdraw is checked the same way and reserves nothing. The chain is measured
+  through the daemon's ancestor counts, or through Electrum's mempool list of the address; when it cannot be
+  measured, only the node's own sends since its start count. Among unconfirmed outputs, those with the shortest chain are spent
+  first. The limit is 25; `unconfirmed_chain_limit` in a coin's entry sets another one, and `0` turns the check off;
+  a QRC20 or SLP token uses the value of its platform's entry. After a restart, the places of unfinished swaps count
+  from the start, before the swaps resume.
+  ZHTLC and coins that are not UTXO coins are not checked. Detail: CRD ch.51, status note of 2026-12-15 before
+  §51.7; PR #636; [Network configuration](docs/NETWORK_CONFIG.md#unconfirmed-chain-limit).
+- **A maker's orders are paused when the wallet's chain of unconfirmed transactions has no room for any of them.**
+  Before, the maker declined such requests while its orders stayed in the order book, so takers kept matching orders
+  that nobody answered. Now all own orders of a pair are paused when none of them has room for its minimum volume.
+  They are announced again by the next order refresh once one of them has room, for example after a new block. While
+  at least one has room, all stay visible, and a request that is too large is declined as before. Paused orders stay
+  saved, and nothing is cancelled. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7; PR #640.
+- **`my_orders` and `order_status` say why an order is paused.** An own maker order with `"paused": true` now also has
+  `"paused_reason"`: the text of the coin that cannot give the agreed chain reads, the text that too many of the
+  wallet's transactions are waiting for a block, or both. An order that has no room itself is shown as paused even
+  while another order keeps its pair visible; the `setprice` answer says the same for a new order. When an order is
+  not paused, both members are left out, as before. Detail: CRD ch.51, second status note of 2026-12-15 before §51.7;
+  PR #640.
 
 #### Code scanning
 
@@ -283,6 +322,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   When other servers were tried and none could be connected, the failure lists the refused ones as well, after
   `not used`. Which servers are refused is unchanged: an `SSL` server still needs a host name. A script that
   matches the old text needs the new one. Detail: PR #599; CRD ch.38 R38.6.4k-R (status note of 2026-12-12).
+- **A transaction refused with "insufficient fee" is sent again with a higher fee.** Verus, Zcash and older
+  Bitcoin-based nodes refuse a fee below their minimum with this text and do not say how much they want. The node
+  did not recognize it, so every new attempt used the same fee, and a swap claim could fail because of it. The node
+  now sends such a transaction again at up to two higher rates. The first pays the normal fee for every started
+  kilobyte, or the server's estimate if that is higher. The second is ten times the normal rate, which stays the
+  upper limit. The two steps also apply to "min fee not met" texts that name no amount; a refusal that names one is
+  answered as before. "Insufficient fee" can also mean a conflict with another transaction. A taker fee, a swap
+  payment or a refund refused with that text alone is therefore sent again only while its inputs are still unspent.
+  The covered sends and the switch `min_fee_retry` are unchanged. Detail: PR #638; CRD ch.38 R38.6.6o (status note
+  of 2026-12-16).
 - **A failing Electrum server is no longer connected once per second.** While none of a coin's Electrum servers
   was connected, the node tried every server of the coin again each second, without end. A server that accepts
   a connection and drops it at once was connected 86,400 times a day, and each attempt wrote three lines to the
@@ -400,8 +449,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   settles the known limitation of 0.4.0-beta.1 "The log warns repeatedly about peer addresses that cannot be
   reached". Detail: PR #607; CRD ch.28 R27d and the status note of 2026-12-12 after R23.
 
+#### Orders
+
+- **An order that is cancelled while the node creates it from a taker order stays cancelled.** A taker order that
+  finds no match in time becomes a maker order. An order cancelled at that moment could be announced to other nodes
+  after its cancellation, so they went on showing an order that no longer existed. Its saved record could also be
+  written again, and an order placed with `save_in_history: false` then came back at the next start. Now the
+  cancellation waits until the order is saved and announced, and then removes it everywhere. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
+- **An order is no longer cancelled by mistake when its pause ends.** While the node announced a paused order again,
+  the periodic check for orders missing from the order book could take it for a missing one. It then announced the order
+  a second time, or cancelled it when the balance could not be read at that moment. Detail: PR #642; CRD ch.12,
+  status note of 2026-12-16 after R7b.
+
 #### Swaps
 
+- **`import_swaps` no longer replaces the record of a running swap.** The call stored every record it was given,
+  also one for a swap that was running on the node, and so replaced the record that swap works with. Such a record
+  is now listed in `skipped` with the text "the swap is running on this node; its record is not replaced", and the
+  other records of the call are imported as before. A swap that still waits for its coins after a start does not
+  count as running yet, so do not import a record for it. Detail: PR #639; CRD ch.51 §51.6I (status note of
+  2026-12-16).
 - **A taker's fee is signed once per swap.** The taker's fee step built, signed and broadcast the fee in one
   call and saved its event afterwards, and a fee step that ran again signed a new fee. Now the signed fee is
   saved in the swap's own record before it is broadcast, and a fee step that runs again broadcasts the saved
@@ -472,6 +540,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   switched off now keeps its port without a moment in which another test could be given it. With two copies of the
   module side by side on two cores, 51 of 220 runs failed before and 0 of 60 after. Five tests of the dial gap
   still measure wall-clock time and can fail on a host loaded that heavily. No production code changes.
+- **Three more tests no longer depend on how fast the host is.** The test that a search for a spend asks every
+  Electrum server relied on the server with the spend not being the fastest; that server now answers only after the
+  two others were asked. A QRC20 subscription test gave a repeated placement 5 seconds; the test server now holds its
+  answer back until the placement has happened, and two related tests do the same. A taker test had a lock time one
+  second away; it now repeats its run with a later lock time when the host was too slow for the run to say anything.
+  With many copies side by side, the search test failed in 6 of 400 runs before and the taker test in 75 of 400; the
+  QRC20 test, with its process stopped for 6 seconds at a time, failed in 7 of 400. After, none of 400 runs of each
+  failed. No production code changes. Detail: PR #644.
+- **CI no longer needs packages.microsoft.com to install protoc.** The hosted runner image lists that server as a
+  package source, and when it refused, `apt-get update` failed and the job stopped. Every "Install protoc" step now
+  runs `scripts/install-protoc.sh`, which removes that source first. protoc comes from the Ubuntu archive, as before.
+  Detail: PR #644.
 - **Two more tests no longer fail on a loaded host.** A swap-evidence readiness test closed a test server's
   connection and started the check before the client had seen that connection end. The check then failed at once
   over the dead connection and never waited for the silent server. The test now waits until the client has seen
@@ -481,6 +561,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   cores, the readiness test failed in 12 of 56 runs before and in none of 408 after. The recovery test failed in 1
   of 304 runs before, and its module in 40 of 56 runs next to a build; after, the test passed all 408 runs and
   the module all 168. No production code changes.
+- **Seven QRC20 and SLP docker tests work again, and CI runs them now.** No CI job ran them before, so they had
+  fallen behind the node. The `docker-tests` job now runs every QRC20 and SLP docker test that is not ignored.
+  Four QTUM tests started their node with a coin entry without `dust`, which made the smallest trade of an order too
+  small to be accepted; they now use the value of the public coins file. A QRC20 swap test compared the swap status
+  with an old list of event names, and a unit test now keeps that list equal to the node's. The two swap tests of an
+  SLP token named no bchd node, which such a swap needs; they now start a small one that validates the tokens against
+  the test chain. The node itself is unchanged. Detail: PR #641.
 
 ### Plans touched
 

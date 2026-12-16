@@ -2578,6 +2578,122 @@ whose silent host the node names in a host line (item 5 of the status note of
 no host itself. Its `error_type`, the reason text of a paused order and the log
 lines are unchanged.
 
+*Status note (2026-12-15, clean side; Reloaded-original; maintainer decisions
+of 2026-12-14 and 2026-12-15). Room in the chain of unconfirmed transactions.*
+It changes no sentence above and adds no condition to R100. Nodes derived from
+Bitcoin Core refuse a transaction with too many unconfirmed ancestors in their
+mempool. A UTXO coin therefore starts no swap, and sends no withdraw, when the
+wallet's chain of unconfirmed transactions has no room for it.
+
+1. *Rule.* A coin has room when A + U + N is at most L - 2. L is the coin's
+   limit: 25, or the value of `unconfirmed_chain_limit` in the coin's entry of
+   the coins file, where `0` means no limit and no check; a QRC20 or SLP token
+   takes the value of its platform's entry, whose chain it shares. A is the number of
+   unconfirmed transactions behind the outputs the send would spend: none when
+   confirmed outputs cover the amount together with what running swaps still
+   have to pay from the coin. U is the number of places reserved by running
+   swaps of the coin. N is what this swap sends from the coin: a taker 2 (its
+   fee and its payment; 1 without a fee), a maker 1, and a swap with a QRC20
+   token 1 more on QTUM for each side. A withdraw counts N = 1 and reserves
+   nothing, so it never takes a place a running swap holds. ZHTLC and coins
+   that are not UTXO coins are not checked.
+2. *Measurement.* With the operator's own daemon, A comes from the daemon's
+   ancestor count of each unconfirmed output. With Electrum, it comes from the
+   address's mempool list and the transactions in it. Every unconfirmed
+   transaction that pays the address is on that list, so a listed transaction
+   that spends an output of another listed one is this wallet's own send, and
+   its parents that are not listed are confirmed. A listed transaction none of
+   whose parents is listed is not known. The node's own sends that the
+   server does not list yet are counted too. When A cannot be measured, only
+   the node's own sends since its start count and the swap may start. Answers are kept until a
+   new block or an own send. Among unconfirmed outputs, the listing offers
+   those with the fewest known ancestors first.
+3. *Places.* A swap reserves N places in the same step as the check, so two
+   swaps judged at the same moment cannot both take the last place. The maker
+   reserves when it answers a request, and gives the places back when the
+   match is dropped or the swap does not start. The taker reserves right before
+   its fee. A place is given back when its send is accepted, and all places
+   when the swap ends. After a restart, the places of unfinished swaps are
+   counted by every check and every withdraw of their coin from the start,
+   before the swaps resume; the swaps are never refused. An unfinished swap
+   counts all the sends of its role until it resumes, also when some of them
+   were made before the restart. When its other coin is not enabled, it does
+   not resume, and its places stay counted until that coin is enabled or the
+   node stops. A check of a QRC20 token counts the places that unfinished
+   swaps keep on QTUM, also when QTUM uses another address. A swap of version
+   two reserves its places at its start without a check and gives them back at
+   its end.
+4. *Where.* The check runs where the readiness check of the status note of
+   2026-11-26 runs. A maker declines a request without room without an
+   answer. A taker's `buy` or `sell` is refused with the text "<ticker>: too
+   many of this wallet's transactions are waiting for a block (<n> of
+   <limit>); wait for the next block and try again", where n is A + U + N and
+   limit is L - 2. A taker swap without room ends before its fee is sent. A
+   withdraw without room is refused with the same text. The maker's orders are
+   not paused by this check.
+
+*Status note (2026-12-15, a second one; clean side; Reloaded-original;
+maintainer decisions of 2026-12-14 and 2026-12-15). A maker's orders are paused
+when none of them has room.* It adds no condition to R100. It replaces the last
+sentence of item 4 of the status note above: the orders are now paused as
+follows. It also adds one member to the answers that the status note of
+2026-11-28 describes.
+
+1. *Room of an order.* An own maker order has room when the check of the status
+   note above would allow a swap of its minimum volume now. Nothing is
+   reserved for this.
+2. *Pause.* The unit is the order-book pair, which holds both directions and
+   the tickers that share an order-book ticker. When at least one own order of
+   the pair was judged and none has room, the pair is paused as under the
+   status note of 2026-11-26: its keep-alives are not sent and its orders are
+   not announced, so peers drop them. They stay saved, and nothing is
+   cancelled. As long as one order has room, every order of the pair stays
+   announced, and a request that its own amount leaves without room is
+   declined as before.
+3. *Resume.* When an order of the pair has room again, every order of the pair
+   is announced again in full. A pair that is also paused for swap evidence
+   stays paused until neither cause is left.
+4. *When it is judged.* The orders are judged in the keep-alive loop, each coin
+   once for all its orders, and only after a change: a new block, an own send,
+   a change of the reserved places or of the locked amounts, or a change of the
+   own orders or their minimum volumes. When the outputs cannot be listed, only
+   the reserved places are counted, so a paused pair can be resumed, with the
+   log line of item 7, before its room is known; the next pass judges it
+   again. A judgement that takes longer than 10 seconds is dropped. An order
+   that was judged before with the same minimum volume then keeps its last
+   judgement until the next pass. An order without one, a new order or one
+   whose minimum volume changed, does not count until it is judged, so a
+   paused pair can be announced until the next pass.
+5. *New orders.* `setprice` judges the new order before it answers. When its
+   pair then has no order with room, the order starts paused. When another
+   order of the pair has room, the new order is announced, also when it has no
+   room itself. An order that is about to be replaced does not count. A taker
+   order that becomes a maker order starts paused when its pair is paused, and
+   is judged at the next pass.
+6. *Answers.* `my_orders` and `order_status` carry `paused` with the value
+   `true` and `paused_reason` for an own maker order whose pair is paused for
+   either cause, and for one that has no room itself while its pair is
+   announced. `paused_reason` is the not-ready text of the order's coins, the
+   refusal text of item 4 of the status note above, or both, the not-ready
+   text first, joined by "; ". The answer to `setprice` carries the same two
+   members in the same cases. Both are absent when the order is not paused.
+   They give the last judgement, and reading them sends no request.
+7. *Log.* One line when a pair is paused by this check, "<base>/<rel>: no order
+   has room (<refusal text>); its orders are paused", and one when it is
+   resumed, "<base>/<rel>: an order has room again; its orders are resumed".
+   The warning of the status note of 2026-11-28 for a new order that starts
+   paused now says "not announced until the cause is gone" in place of "not
+   announced until its coins are ready", since either cause can hold it back.
+8. *Known limits.* A check that reserves nothing judges each coin of a swap on
+   its own. When both coins use the places of one chain (QTUM and a QRC20
+   token, or two QRC20 tokens), it can therefore allow one swap too many
+   exactly at the limit: an order stays announced, or a `buy` or `sell` is
+   accepted. The check that reserves, before the maker's answer and before the
+   taker's fee, counts both coins, so the swap ends there and no fee is sent.
+   A request that the maker has accepted holds its places until the match is
+   connected or times out, so at the limit a pair can be paused for that time
+   and until the next pass.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -3145,6 +3261,28 @@ the six send-failure events (the status note of 2026-12-14 after R50A).
 
 No configuration switch selects another form. This chapter records no such
 member for the reference; items 1 to 5 are Reloaded's own rules.
+
+*Status note (2026-12-16, clean side; Reloaded-original; maintainer's decision
+of 2026-12-15). `import_swaps` does not replace the record of a running swap.*
+It changes no sentence above and adds to item 4 of the note of 2026-12-07.
+
+1. *The rule.* A record whose swap runs in this node, legacy or version two,
+   is not stored: its uuid is listed in `skipped` with a fixed text, the saved
+   record and the swap index are not written, and the other records of the
+   call are imported as before. When the node cannot read its list of running
+   swaps, the record is listed in `skipped` with that error. The check follows
+   the one for a redacted copy. Both request forms answer the same.
+2. *Why.* A running swap saves its events in its record. An import in between
+   replaced that record.
+3. *Two limits.* The check and the save are not one step: the record of a swap
+   that starts in between can still be replaced. An unfinished swap that waits
+   for its coins or for its swap lock after a start is not in the list of
+   running swaps, so its record can still be replaced.
+
+No configuration switch selects the earlier behavior. This chapter records no
+reference behavior for such an import. Test:
+`import_swaps_does_not_replace_the_record_of_a_running_swap_on_both_surfaces`
+in `mm2src/mm2_main/src/rpc/lp_commands/swap_rpc_tests.rs`.
 
 ## 51.6J Bound Record Before a Broadcast, Recovery Preview, and Repeated Recovery
 
@@ -7406,3 +7544,19 @@ reference rows alike.
   note (the look for a second broadcast) and item 7 of T69 belong to it;
   they record the maintainer's decision of 2026-12-14 and rest on the
   status note of 2026-12-14 after chapter 35 R35.1.12 about the look.
+- *Clean-side addition of 2026-12-15 (PR #636):* the status note before §51.7
+  on the room in the chain of unconfirmed transactions. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
+  this repository's code and on the public mempool rules of Bitcoin Core,
+  takes no forbidden-class input and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-15 (PR #640):* the second status note of that
+  date before §51.7, on the pause of a maker's orders without room and on the
+  `paused_reason` member of `my_orders` and `order_status`. Reloaded-original;
+  it records the maintainer's decisions of 2026-12-14 and 2026-12-15, rests on
+  this repository's code, takes no forbidden-class input and changes no
+  sentence of the chapter besides the one of the status note it names.
+- *Clean-side addition of 2026-12-16 (PR #639):* the status note of that date
+  in §51.6I (`import_swaps` does not replace the record of a running swap).
+  Reloaded-original; it records the maintainer's decision of 2026-12-15 and
+  rests on this repository's code. It takes no reference input and no
+  forbidden-class input and changes no sentence of the chapter.
