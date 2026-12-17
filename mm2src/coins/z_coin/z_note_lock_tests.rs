@@ -244,6 +244,7 @@ impl LightCoinFixture {
             shielded_history: history,
             wallet_db_scan_complete: AtomicBool::new(true),
             wallet_db_scanned_through: AtomicU64::new(scanned_through),
+            wallet_scan_not_ready: AtomicBool::new(false),
             pending_receipts: Mutex::new(HashMap::new()),
             consensus_params: params.clone(),
             v6_decline_log: Mutex::new(V6DeclineLog::default()),
@@ -492,32 +493,7 @@ impl LightCoinFixture {
             u64::from(height) - 1,
             "the containing block must follow the scanned tip directly"
         );
-        let bundle = tx.sapling_bundle().expect("a shielded transaction");
-        let compact_tx = zcash_compact::CompactTx {
-            index: 1,
-            txid: tx.txid().as_ref().to_vec(),
-            spends: bundle
-                .shielded_spends()
-                .iter()
-                .map(|spend| zcash_compact::CompactSaplingSpend {
-                    nf: spend.nullifier().0.to_vec(),
-                })
-                .collect(),
-            outputs: bundle
-                .shielded_outputs()
-                .iter()
-                .map(|output| zcash_compact::CompactSaplingOutput {
-                    cmu: output.cmu().to_bytes().to_vec(),
-                    ephemeral_key: output.ephemeral_key().0.to_vec(),
-                    ciphertext: output.enc_ciphertext()[..52].to_vec(),
-                })
-                .collect(),
-            ..Default::default()
-        };
-        let mut block = empty_compact_block(u64::from(height), height as u8, (height - 1) as u8);
-        block.vtx = vec![compact_tx];
-        block.chain_metadata = None;
-        self.scan_blocks(&[block], u64::from(height));
+        self.scan_blocks(&[compact_block_containing(tx, height)], u64::from(height));
     }
 
     fn scan_blocks(&mut self, blocks: &[zcash_compact::CompactBlock], through: u64) {
@@ -533,6 +509,36 @@ impl LightCoinFixture {
             .store(scanned, AtomicOrdering::Relaxed);
         self.set_tip(self.tip.max(through));
     }
+}
+
+/// The block at `height` made of the spends and outputs of `tx`, as a lightwalletd serves it.
+fn compact_block_containing(tx: &ZTransaction, height: u32) -> zcash_compact::CompactBlock {
+    let bundle = tx.sapling_bundle().expect("a shielded transaction");
+    let compact_tx = zcash_compact::CompactTx {
+        index: 1,
+        txid: tx.txid().as_ref().to_vec(),
+        spends: bundle
+            .shielded_spends()
+            .iter()
+            .map(|spend| zcash_compact::CompactSaplingSpend {
+                nf: spend.nullifier().0.to_vec(),
+            })
+            .collect(),
+        outputs: bundle
+            .shielded_outputs()
+            .iter()
+            .map(|output| zcash_compact::CompactSaplingOutput {
+                cmu: output.cmu().to_bytes().to_vec(),
+                ephemeral_key: output.ephemeral_key().0.to_vec(),
+                ciphertext: output.enc_ciphertext()[..52].to_vec(),
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let mut block = empty_compact_block(u64::from(height), height as u8, (height - 1) as u8);
+    block.vtx = vec![compact_tx];
+    block.chain_metadata = None;
+    block
 }
 
 fn nullifiers(tx: &ZTransaction) -> BTreeSet<[u8; 32]> {
@@ -2522,7 +2528,10 @@ mod history_fee;
 mod internal_change;
 mod native_saved_fee;
 mod pirate1_withdraw;
+mod record_after_scan;
 mod saved_fee;
+mod scan_readiness;
+mod send_during_scan;
 mod swap_addresses;
 mod wallet_db_busy;
 mod withdraw_balance_change;
