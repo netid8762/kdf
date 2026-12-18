@@ -1,5 +1,6 @@
 use super::check_balance::{check_my_coin_balance_for_swap, CheckBalanceError, CheckBalanceResult,
                            TakerFeeAdditionalInfo};
+use super::claim_request::ClaimRequests;
 use super::claim_retry::{still_claiming_text, ClaimRetry};
 use super::display_amounts::DisplayDecimals;
 use super::evidence_wait::{clock_secs, non_final_retry_text, refund_cap_text, refund_gate_cap_text,
@@ -152,7 +153,10 @@ pub const TAKER_ERROR_EVENTS: [&str; 14] = [
     "TakerPaymentRefundFailed",
 ];
 
+#[path = "reopen_finished.rs"] mod reopen_finished;
 #[path = "taker_claim.rs"] mod taker_claim;
+pub(crate) use reopen_finished::{reopen_candidate, spawn_reopen_checks};
+pub use reopen_finished::{MakerPaymentSettled, MakerPaymentSettlement};
 
 pub fn stats_taker_swap_dir(ctx: &MmArc) -> PathBuf { ctx.dbdir().join("SWAPS").join("STATS").join("TAKER") }
 
@@ -178,6 +182,7 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
             signed_taker_fee: None,
             claim_retry: None,
             signed_payment: None,
+            maker_payment_settled: None,
         }),
         Err(e) => return ERR!("{}", e),
     };
@@ -191,6 +196,22 @@ async fn save_my_taker_swap_event(ctx: &MmArc, swap: &TakerSwap, event: TakerSav
                 | TakerSwapEvent::MakerPaymentSpendFailed(_)
         ) {
             taker_swap.claim_retry = None;
+        }
+        // The run writes the two failure events of its claim stages only after the maker's refund is confirmed, so
+        // they say in the same write that the maker payment is settled; the next start then does not look at the swap
+        // again. A claim, or a confirmed one, says that it is not: a run that resumes after the failure event and
+        // claims after all removes the member.
+        match event.event {
+            TakerSwapEvent::MakerPaymentSpendFailed(_) | TakerSwapEvent::MakerPaymentSpendConfirmFailed(_) => {
+                taker_swap.maker_payment_settled = Some(MakerPaymentSettled {
+                    result: MakerPaymentSettlement::Refunded,
+                    at: event.timestamp,
+                });
+            },
+            TakerSwapEvent::MakerPaymentSpent(_)
+            | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+            | TakerSwapEvent::MakerPaymentSpendConfirmed => taker_swap.maker_payment_settled = None,
+            _ => (),
         }
         taker_swap.events.push(event);
         let new_swap = SavedSwap::Taker(taker_swap);
@@ -338,6 +359,11 @@ pub struct TakerSavedSwap {
     /// ([`SavedSwap::hide_secrets`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signed_payment: Option<BytesJson>,
+    /// How the maker payment of a finished swap whose claim failed was settled after all, when the node knows it
+    /// ([`MakerPaymentSettled`]): the start of the node then does not look at the swap again. Absent in every other
+    /// record, in a record written by an older build, and in the swap-status report to the network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maker_payment_settled: Option<MakerPaymentSettled>,
 }
 
 impl TakerSavedSwap {
@@ -387,9 +413,25 @@ impl TakerSavedSwap {
     /// CRD ch.51 §51.6L R135 item 1: false for a record with a failure before the taker payment, a refund of the
     /// taker payment, or a confirmed claim, and for a record that holds a claim without
     /// `MakerPaymentSpendConfirmFailed`.
+    ///
+    /// Of the records that are not finished, it is true for one that holds `claim_retry` and no claim: the node still
+    /// tries to send the claim, and `recover_funds_of_swap` makes it try at once.
+    ///
+    /// A record that holds `maker_payment_settled` is not recoverable, whatever the result: the maker payment is
+    /// claimed or refunded, and a record that holds `TakerPaymentSpent` never leads the recovery to a refund of the
+    /// taker payment.
     pub fn is_recoverable(&self) -> bool {
-        if !self.is_finished() {
+        if self.maker_payment_settled.is_some() {
             return false;
+        }
+        if !self.is_finished() {
+            let holds_a_claim = self.events.iter().any(|saved| {
+                matches!(
+                    saved.event,
+                    TakerSwapEvent::MakerPaymentSpent(_) | TakerSwapEvent::MakerPaymentSpentByWatcher(_)
+                )
+            });
+            return self.claim_retry.is_some() && !holds_a_claim;
         };
         let mut claim_recorded = false;
         let mut claim_confirm_failed = false;
@@ -850,6 +892,8 @@ pub struct TakerSwap {
     resumed_at_claim_step: AtomicBool,
     /// The state of the tries to send the claim as the record held it when the swap was restored from it.
     restored_claim_retry: Option<ClaimRetry>,
+    /// Where this run is with its claim of the maker payment, and the callers that asked it for a try.
+    claim_requests: ClaimRequests,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1534,6 +1578,7 @@ impl TakerSwap {
             fee_step_resumes: AtomicBool::new(false),
             resumed_at_claim_step: AtomicBool::new(false),
             restored_claim_retry: None,
+            claim_requests: ClaimRequests::default(),
             mutable: RwLock::new(TakerSwapMut {
                 data: TakerSwapData::default(),
                 other_maker_coin_htlc_pub: H264::default(),
@@ -4033,6 +4078,8 @@ impl AtomicSwap for TakerSwap {
     fn maker_coin(&self) -> &str { self.maker_coin.ticker() }
 
     fn taker_coin(&self) -> &str { self.taker_coin.ticker() }
+
+    fn claim_requests(&self) -> Option<&ClaimRequests> { Some(&self.claim_requests) }
 }
 
 pub struct TakerSwapPreparedParams {
@@ -4606,7 +4653,7 @@ mod taker_swap_tests {
             .into_mm_arc()
     }
 
-    fn eth_tx_for_test() -> SignedEthTx {
+    pub(super) fn eth_tx_for_test() -> SignedEthTx {
         // raw transaction bytes of https://etherscan.io/tx/0x0869be3e5d4456a29d488a533ad6c118620fef450f36778aecf31d356ff8b41f
         let tx_bytes = [
             248, 240, 3, 133, 1, 42, 5, 242, 0, 131, 2, 73, 240, 148, 133, 0, 175, 192, 188, 82, 20, 114, 128, 130, 22,
