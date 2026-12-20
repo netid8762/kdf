@@ -22,7 +22,8 @@
 //!
 //! # Invariants
 //!
-//! - A directed read asks one node, never fails over, and gives up after the per-node cutoff of the failover path.
+//! - A directed read asks one node, never fails over, and gives up after the per-node cutoff of the failover path. A
+//!   log read applies that cutoff to each of its requests (`eth_logs_window`).
 //! - The payment-state read and the spend read ask each node at its own latest block, and every answer carries that
 //!   block's height and timestamp. Two answers whose tip timestamps are more than [`MAX_TIP_GAP_SECS`] apart leave
 //!   the attempt undetermined.
@@ -161,15 +162,22 @@ impl EthCoin {
     }
 
     /// The readiness check before a swap starts of a TRX or TRC20 coin (CRD ch.51 R100, maintainer decision of
-    /// 2026-11-25/26): the coin's TRON node list (a token's is its platform's) under its effective policy, which
-    /// handles the trusted node and a coin relaxed to its one host. TRON keeps no record of when a node last answered,
-    /// so every node is unknown and gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its
-    /// solidified head block, asked of that node alone and bounded by the probe bound, at most once per window per
+    /// 2026-11-25/26): the coin's TRON node list (a token's is its platform's) under its effective policy: two
+    /// distinct hosts that agree; the trusted node (`swap_evidence_node`); or the one host of a coin relaxed by
+    /// `swap_evidence_allow_single_host`, which counts as the trusted node. Otherwise, with fewer than two distinct
+    /// hosts, the coin is not ready. TRON keeps no record of when a node last answered, so every node is unknown and
+    /// gets the probe of [`crate::eth::tron::swap::watch::solidified_head_answers`]: its solidified head block,
+    /// asked of that node alone and bounded by the probe bound, at most once per
     /// host. The probes of a platform and its tokens share the scope `tron:<platform ticker>`.
+    ///
+    /// When the hosts are ready, the bound swap contract must be the reviewed build as well
+    /// ([`EthCoin::swap_contract_ready`], CRD ch.21 R21.B2); a coin whose hosts are not ready answers the hosts'
+    /// reason and reads no contract. A coin that binds no contract is not refused by that step.
     ///
     /// # Errors
     ///
-    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only.
+    /// The text of [`crate::swap_evidence::not_ready_text`], which names the coin and the kind only, or the text of
+    /// [`EthCoin::swap_contract_ready`].
     async fn tron_evidence_ready(&self, mode: crate::swap_evidence::ReadyMode) -> Result<(), String> {
         use crate::eth::tron::swap::watch::solidified_head_answers;
         use crate::swap_evidence::{evidence_ready, not_ready_text, shared_readiness_probes, HostReadiness,
@@ -182,6 +190,7 @@ impl EthCoin {
         let policy = self.swap_evidence_policy();
         let scope = format!("tron:{}", self.platform_ticker());
         let nodes = api.node_urls();
+        // The hosts come first: a coin whose hosts are not ready answers that reason, and reads no contract.
         evidence_ready(
             self.ticker(),
             &policy,
@@ -208,7 +217,8 @@ impl EthCoin {
                 }
             },
         )
-        .await
+        .await?;
+        self.swap_contract_ready().await
     }
 }
 
@@ -373,7 +383,8 @@ impl Web3Instance {
     }
 
     /// The logs of `address` with the first topic `topic` in blocks `from` to `to`, both inclusive, as this node
-    /// reports them. `querier` must be a querier over this node's provider.
+    /// reports them. `querier` must be a querier over this node's provider; each of its requests gives up after the
+    /// per-node cutoff.
     pub(crate) async fn swap_logs(
         &self,
         querier: LogsQuerier,
@@ -382,7 +393,12 @@ impl Web3Instance {
         from: u64,
         to: u64,
     ) -> Result<Vec<Log>, String> {
-        within_node_cutoff(&self.url, "eth_getLogs", querier.get_logs(topic, address, from, to)).await
+        // The read bounds each of its requests by the per-node cutoff itself, not the read as a whole (CRD ch.17,
+        // status note of 2026-12-19 after R17.8.2, item 1).
+        querier
+            .get_logs(topic, address, from, to)
+            .await
+            .map_err(|e| format!("eth_getLogs failed: {}", node_error_text(&self.url, &e)))
     }
 
     /// The timestamp of block `block` of this node, or of its latest block (`eth_getBlockByNumber`).
