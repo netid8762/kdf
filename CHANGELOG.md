@@ -11,6 +11,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **The `chain_variant` values `BTC`, `PPC`, `RICK`, `MORTY` and `RVN` read only their own header forms.** `BTC` and
+  `PPC` read only 80-byte headers, `RICK` and `MORTY` only Equihash headers, and `RVN` only the KawPoW header of
+  version `0x30000000` and 80-byte headers. Before, these values also recognized other forms by the header's
+  version. No entry of the shared coins file reads differently. MEWC (`chain_variant` `BTC`) now reads its headers
+  only through `header_layout_fallback_families`.
+  - *What to do:* a coin entry of your own that relied on the recognition by version under one of these values
+    needs the key of its layout (see "Changed" below). With `header_layout_fallback_families` set to `[]`, add
+    `"header_layout": "kawpow_auxpow_mixed"` to the MEWC entry. Detail: PR #681; CRD ch.37 R37.5.14e.
 - **UTXO coins whose nodes have no unconfirmed-chain limit now stop at the same limit as the others.** Every UTXO
   coin now starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room (see
   "Changed" below). The limit is 25 for every coin and two places are kept free, so also for BCH, its SLP tokens and
@@ -204,6 +212,14 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   before a refund, and when the node's check at start-up finds the taker's claim of a swap that ended as failed:
   a claim below the count is not recorded as confirmed and is looked at again. A swap on a coin with a setting above
   one shows as running for longer. Detail: PR #665; CRD ch.51, status note of 2026-12-19 at the end of §51.6M.
+- **The recovery of a finished legacy swap looks at its confirmed claim again.** `recover_funds_of_swap` no longer
+  refuses a swap whose record holds its own confirmed claim before it looks at the chain. A claim found with the
+  swap's confirmation count is refused as before. When the claimed payment is unspent, for example after a chain
+  reorganization removed the claim, the claim is sent again: on a UTXO-based coin the recorded claim is broadcast
+  first, and a new claim is built when a node does not take it for its fee or its bytes. When the counterparty's
+  refund of that payment is final, the node's own payment is refunded. Every other finding is refused and nothing
+  is built. The recovery preview answers the same; `recoverable` stays false for such a swap.
+  Detail: PR #676; CRD ch.51, status note of 2026-12-20 at the end of §51.6M.
 - **A failed send in a legacy swap names its transaction in the swap's events.** Six failure events of a legacy swap
   (`MakerPaymentTransactionFailed`, `TakerPaymentTransactionFailed`, `TakerPaymentSpendFailed`,
   `MakerPaymentSpendFailed`, `MakerPaymentRefundFailed`, `TakerPaymentRefundFailed`) gain the optional member
@@ -261,6 +277,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   through the refund gate. A claim or refund that the nodes agree was mined and failed ends with the error text the
   swap recognizes for such a transaction. A TRC20 token approval and the validation of the DEX fee now wait for a
   solidified receipt. Detail: PR #673; CRD ch.21 R21.11D.10, status note of 2026-12-19 at R21.B5.
+- **A swap waits when the secret cannot yet be read from the maker's spend.** When the taker has found the maker's
+  spend of its payment but the read of the secret from that spend is undetermined, because the nodes disagree or too
+  few answer, the swap no longer ends. It reads the secret again from the same spend, with a pause that doubles from
+  10 seconds up to 10 minutes and no time limit, and claims once the secret is read. Each round also looks at the
+  maker payment: a watcher's claim found there is recorded (`MakerPaymentSpentByWatcher`) and confirmed, and nothing
+  is sent; a final refund by the maker of its own payment ends the swap with `TakerPaymentWaitForSpendFailed`, since
+  no claim can succeed then. A node stop saves no event, and the next start reads again. A watcher reads the secret
+  again with a pause that doubles from its search interval up to one hour, for at most 30 days after the taker
+  payment's lock time, and then stops; it renews its entry meanwhile, so that no second watcher starts for the same
+  swap. Detail: PR #675; CRD ch.51 §51.6G, status note of 2026-12-20 under R100, and the note after R128 item 4.
 
 #### Start-up and configuration
 
@@ -378,6 +404,24 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and the new readers gave the same result for the public headers of 122 coins. A header now keeps and stores the
   bytes the server sent instead of a re-encoding of them; the two differ only for byte forms that no node produces,
   and headers served in such a form no longer pass the checks. Detail: PR #669; CRD ch.37 §37.5.13.
+- **Both header keys of a coin entry accept the same layout names.** `protocol.chain_variant` and
+  `protocol.header_layout` now accept every name of the header layout table, and a name selects the same layout
+  under either key: `detect`, `BTC`, `PPC`, `equihash`, `RICK`, `MORTY`, `auxpow`, `firo`, `flux`, `RVN`, `kawpow`,
+  `QTUM`, `LBC`, `PIVX`, `KRGN`, `riecoin`, `kawpow_auxpow_mixed`, `bitcoin_atom` and `primecoin`. `header_layout`
+  wins when both are present; an unknown value in either key still refuses the coin, and the error lists the
+  accepted names. New layouts: `kawpow` reads the 120-byte KawPoW header whatever its version (Sharecoin),
+  `bitcoin_atom` reads the 80-byte header and, from block 505888, its four-byte flags word, and `primecoin` reads the
+  header with its prime-chain multiplier. `BTC` and `PPC` now read only 80-byte headers, `RICK` and `MORTY` read the
+  Equihash form for every header, and `RVN` reads only the KawPoW form of version `0x30000000` and 80-byte headers
+  (see "Breaking changes"); `RIC` and `MEWC` under `BTC` are read by the fallback, as `RIC` was before. An entry without either key reads as before. A
+  `chain_variant` value other than the nine known before is refused by released GLEEC KDF versions and by earlier
+  Reloaded releases, and a `header_layout` value other than `riecoin` and `kawpow_auxpow_mixed` by earlier Reloaded
+  releases (GLEEC KDF ignores that key). Header verification (`enable_spv_proof`, `spv_conf`) is refused for the Kerrigan layout
+  whichever key selects it. Detail: PR #681; CRD ch.37 §37.5.14.
+- **A coin entry without a header key is told which key to add.** When the median-time read of such a coin finds
+  the newest headers of its chain in a form other than the plain 80-byte header, one `info` line per activation
+  names the coin and the `header_layout` value to add (`auxpow`, `equihash`, `firo`, `flux` or `RVN`), or names the
+  forms when no one value reads them. It changes no read. Detail: PR #681; CRD ch.37 R37.5.14d.
 - **UTXO coins spend confirmed outputs first.** The inputs of a send were chosen by value only, smallest first, so a
   send could spend unconfirmed change while confirmed outputs would have covered it. Each send then added one more
   link to a chain of unconfirmed transactions, and nodes derived from Bitcoin Core refuse a transaction once that
@@ -621,6 +665,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   it by its id. Two warnings of BCH about an output whose transaction cannot be read also name that transaction by
   its id. A script that reads the transaction from such a text needs another source, such as the swap's recovery
   record. Detail: PR #650; CRD ch.51 (status note of 2026-12-17 after R27a).
+- **A withdraw that never confirms no longer hides coins until the coin is disabled.** After a withdraw of a UTXO
+  coin was broadcast, its inputs stayed out of the coin's spendable list, and its change stayed in, until the coin was
+  disabled or the node restarted, even when the transaction left the mempool unconfirmed. Such an entry now expires
+  after three block gaps of the chain, measured over the last eleven blocks: at least 5 minutes, at most 24 hours,
+  and 24 hours while the block times cannot be read. While no new block arrives, the time since the last one counts
+  as the gap, so a stalled chain or server keeps the entry longer. An entry goes only after every later send that
+  spends its change. Swap sends keep their entries as before. With a server that lists no unconfirmed
+  transactions, or after a switch to another server, a withdraw still waiting in the mempool can have its inputs
+  offered again after its entry expires; a second send of them then fails or one of the two sends confirms. Detail:
+  PR #674; CRD ch.38 R38.5B.10.
 
 #### EVM coins and ERC20 tokens
 
@@ -637,6 +691,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   An error of `recover_funds_of_swap` that ended on an undetermined read named the fix twice, once in the coin's
   words and once in the swap's; it now names it once, on every coin family. Detail: PR #624; CRD ch.17, status
   note of 2026-12-13 after R17.8.3a; ch.39, status note of 2026-12-13 after R39.5.5.
+- **A legacy swap whose own EVM payment is already refunded ends as refunded, even when no node returns the
+  refund's log.** When the swap contract showed the payment as refunded but none of the coin's nodes returned
+  the `SenderRefunded` log, for example because the nodes keep no logs that old, the read of the refund stayed
+  undetermined. The swap could then neither finish nor send a refund, because the contract refuses a second one.
+  Now the node also reads the contract's own record of the payment, at the block its required confirmations
+  below the tip. When the state there is refunded and the stored payment hash equals the hash the node computes
+  from its own payment, the payment is refunded. Only the payment's sender can refund it, so the read is safe.
+  The read follows the coin's swap-evidence policy, so with two hosts both must agree. The swap then ends with
+  its usual refund event (`TakerPaymentRefunded` or `MakerPaymentRefunded`). The event carries an empty `tx_hex`
+  and `tx_hash` when no node returned the refund's transaction, and that transaction when one did. Nothing is
+  sent. Before it sends its refund, an EVM maker now reads its payment this way once. When a node refuses the
+  refund because the payment is no longer in the sent state, the maker reads it once more. The refusal alone
+  decides nothing. A finished swap with the empty refund shows it in `my_swap_status` and the other status
+  answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
+  Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
 
 ### Fixed
 
@@ -1028,12 +1097,18 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   P1 and P2 built, in PR #666; status in progress, P3 (the lab row) after the merge.
 - [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — new (0.6.0): one file per UTXO header layout, in
   steps L1 to L5; step L1 built, in PR #669.
+- [`utxo-header-layouts`](docs/plans/utxo-header-layouts.md) — step L2 built: both keys accept every layout name,
+  the layouts `kawpow`, `bitcoin_atom` and `primecoin`, and the missing-key line, in PR #681.
 - [`utxo-header-family-selection`](docs/plans/utxo-header-family-selection.md) — replaced by `utxo-header-layouts`,
   which takes over its open steps.
 - [`swap-recovery-made-complete`](docs/plans/swap-recovery-made-complete.md) — part 17 added and built: the taker
   refunds its payment when the maker's refund is confirmed and the taker payment is unspent, in PR #659.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 1 built: a
   legacy swap's claim is confirmed at the swap's own count, in PR #665.
+- [`withdraw-entry-expiry-by-block-time`](docs/plans/withdraw-entry-expiry-by-block-time.md) — design §1a added and
+  item 1 built: a withdraw's entry expires after three block gaps, in PR #674.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 2 built: the
+  recovery of a finished swap looks at its confirmed claim again, in PR #676.
 
 ### Known limitations
 
@@ -1051,6 +1126,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **A maker swap can show as failed although its claim is in.** When the maker reaches its refund deadline while its
   claim of the taker payment has fewer confirmations than the swap's setting, the swap ends with a failed refund and
   stays shown as failed after the claim reaches the count. Detail: PR #665.
+- **An EVM refund read from the swap contract has no transaction hash.** When a legacy swap's own EVM payment is
+  shown refunded by the contract and no node returns the refund's log, the refund event of the swap has an empty
+  `tx_hex` and `tx_hash`. A client that needs the refund's transaction hash does not get it in this case. A swap
+  contract that stores another payment hash than the one the node computes is never read this way. Its refunds
+  stay undetermined as before. V2 swaps are not covered. Detail: PR #670; CRD ch.51, status note of 2026-12-19 after
+  R118.
 
 ## [0.5.3-beta.1] — 2026-12-12
 
