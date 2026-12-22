@@ -1914,6 +1914,11 @@ rule.
 > R83 item 4 refuses as before. The taker's manual recovery for a recorded
 > claim that is not confirmed is bound by R135.
 
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** A refund of the node's own payment can be sent
+> on one host's answer when fewer than two hosts answer: the status note of
+> 2026-12-19 at the end of §51.6G. No sentence above is changed.
+
 ## 51.6E Reference Behavior of the Coin Families: Spend Search, Secret Extraction, Refund Eligibility
 
 > **Status (2026-11-22; KDF Spec Reader, round 0.5.0-23).** Reference record,
@@ -3101,6 +3106,206 @@ status note of 2026-11-26, for EVM coins and their tokens.
      stop serving logs.
    - V2 swaps are not part of this note.
 
+*Status note (2026-12-19, clean side; Reloaded-original; maintainer decisions
+of 2026-12-19). A refund sent on one host's answer.* It makes one exception to
+item 3 for the refund of the node's own payment in a legacy swap. It changes
+no other sentence above. A wrong answer of one host before a refund leads at
+worst to a refund that the chain refuses: the chain takes no refund of a spent
+output, and none before the lock time. On an EVM chain such a refund is still
+mined and costs its fee.
+
+1. *Where.* The route is used in two places:
+   - a refund of the node's own payment by `recover_funds_of_swap` (§51.6D);
+   - the refund step of the maker and of the taker, at the moment it would end
+     with its refund-failed event because a refund read stays undetermined
+     (the status notes after item 9). The step then makes one more attempt.
+   A swap of version two is unchanged.
+2. *Which answers.* A read of such an attempt can take a single answer. The
+   coin's policy must be two hosts (items 1 and 7), or too few nodes (items 4
+   and 9). Exactly one host must have answered, and no answer may contradict
+   it. Then the read takes that answer, but only when the answer leads toward
+   the send: the payment was sent, it is not spent, the refund gate is open.
+   An answer that would end the attempt with a conclusion about the payment
+   leaves the read undetermined, as before: not sent, spent, refunded, and
+   the found transaction of R117. A refund gate that answers "not yet" is a
+   wait, as before.
+3. *Unchanged.*
+   - Two answers that differ, and two equal answers whose tips lie too far
+     apart. A host that shows the own payment refunded or spent, in the swap
+     contract's state, in a history or in an index, answers otherwise than
+     "not spent", also when its read of the spending transaction then fails.
+   - A trusted node that does not answer, and the operator's own daemon.
+   - A read with no answer at all.
+   - Every read of a claim step.
+   - Every read made to conclude that the own payment is refunded or spent,
+     also where a family reads it from the swap contract's state. One is the
+     read of the status note of 2026-12-19 after R118, which finds an EVM
+     refund from the contract's state without its log. A host that gives
+     that answer answers otherwise than "not spent".
+   - Every read of the counterparty's payment, also inside a refund step.
+     One is the maker's look at the taker payment before its refund
+     (§51.6A). Another is a read that the counterparty's refund is
+     confirmed. Another is the look of `recover_funds_of_swap` at the
+     payment that a confirmed claim spends (the status note of 2026-12-20
+     at the end of §51.6M). These keep two agreeing hosts. Only the reads of
+     the own refund that follow them may take a single answer. A claim that
+     this look sends again is a claim step.
+   - The checks at the swap start, and the readiness check.
+4. *No setting.* The route is fixed behavior. No parameter turns it on or off.
+   The setting `swap_evidence_allow_single_host` does not change it, since
+   that setting decides which host a swap trusts. A node whose setting is
+   `false` uses the route as well.
+5. *Families.* Every family that switched to R100 (item 4 of the status note of
+   2026-11-23), TRON included (maintainer's decision of 2026-12-21). Sia reads
+   through one trusted node, so the route never applies to it.
+6. *The record.*
+   - The entry of a refund (`RefundedMyPayment`) whose attempt took a single
+     answer carries `sent_on_one_host` with the value `true`. That holds for
+     an accepted refund and for one whose send failed. The member is absent
+     in every other entry, also in a claim entry and in an entry without a
+     transaction.
+   - The node logs one warning per such attempt. It names the swap, the coin
+     and how many hosts answered, and no host.
+   - `my_swap_recovery_status` shows the member in `attempts`.
+   - A manual refund of a TRON coin hands its signed transaction to the
+     attempt before the broadcast, and then the outcome, as R114 and R115
+     items 1 and 3 say for a covered path (maintainer's decision of
+     2026-12-21). So the entry keeps the transaction also when the bound of
+     the call ends the wait for the agreed receipt, and the task of item 10
+     can confirm it. The outcome is `accepted` or `unknown`, never
+     `refused`. TRON does not become a covered coin: its claim hands nothing
+     over, its recorded bytes are not broadcast again, and a call with
+     `use_recorded_tx` is refused when the record holds such an entry.
+7. *Manual refund.* The answer of `recover_funds_of_swap` is as before: a
+   refund that a server accepted is answered as `RefundedMyPayment`.
+8. *The run.*
+   - When the attempt of item 1 sends a refund that a server accepts, the step
+     still ends with its refund-failed event (`MakerPaymentRefundFailed`,
+     `TakerPaymentRefundFailed`). The text of the event says that the refund
+     was sent on one host's answer and waits for a confirmation, and it names
+     the transaction.
+   - The record gets an entry of origin `swap` with `broadcast` `accepted`,
+     the transaction and the member of item 6.
+   - The swap stays recoverable. A wallet shows such a swap as failed until
+     the confirmation of item 9. Then `recovered_later` shows the refund (the
+     status note of 2026-12-18 at the end of §51.6M, item 7). Before that,
+     `recovered_later` does not take an entry that has `sent_on_one_host`
+     and no `confirmed_at`.
+   - An attempt that sends nothing ends the step as before.
+   - No event type is added.
+9. *Concluded only under the normal rule.*
+   - A refund entry gets `confirmed_at` only when its transaction is seen
+     confirmed under R100: by two agreeing hosts, the trusted node or the
+     operator's own daemon.
+   - "Confirmed" means what it means at the end of the taker's claim stage on
+     a refund (§51.6M, the first status note of 2026-12-17, item 5). On a
+     UTXO-based coin: one confirmation, read under R134, also when the swap
+     asks for more confirmations of its claims (the status note of
+     2026-12-19 at the end of §51.6M). On the other coins: an agreed read of
+     the chain state.
+   - On an EVM coin, the agreed read of the status note of 2026-12-19 after
+     R118 confirms the entry as well when it shows the own payment refunded,
+     also without the refund's transaction: only the payment's sender can
+     refund it (maintainer's decision of 2026-12-20).
+   - The entry is then changed as a confirmed claim changes its entry (the
+     status note of 2026-12-18 at the end of §51.6M, item 7).
+10. *The follow-up.* One background task of the node:
+    - Every 15 minutes it looks at each refund entry of a legacy swap that
+      has `sent_on_one_host` and no `confirmed_at`. The lock time of the
+      swap's own payment must be at most 30 days ago.
+    - It finds these entries again at start-up from the records.
+    - It needs only the coin of the refund, and waits while that coin is not
+      enabled.
+    - For one check it holds the guard of R104 and not the swap lock. It
+      writes only the recovery record. While a check runs,
+      `recover_funds_of_swap` for that swap is refused as R104 says.
+    - A confirmation by item 9 sets `confirmed_at`.
+    - When no host that answers knows the transaction, the task broadcasts
+      the recorded bytes again. One answering host is enough for this,
+      since the bytes are the same transaction. It never builds a
+      transaction.
+    - When an agreed read shows the refund mined and failed, the entry stays
+      without `confirmed_at`. The node logs one warning that names the swap,
+      the transaction and `recover_funds_of_swap`. The task leaves the entry
+      alone until the node stops.
+    - When an agreed read shows the payment spent by another transaction, the
+      entry stays as it is. The node logs one warning that names the swap and
+      `recover_funds_of_swap`, once per run of the node.
+    - Anything else waits for the next round.
+    - A coin that never gets a second answering host keeps its entry
+      unconfirmed. A manual call can be repeated (R117 with
+      `use_recorded_tx`).
+11. *Known limits.*
+    - A maker whose look at the taker payment stays undetermined sends no
+      refund this way, also when the outage is on the other coin.
+    - An attempt that gets no answer at all sends nothing. The manual call is
+      the way on.
+    - On an EVM chain a refund that the contract refuses, for example one
+      sent before the lock time, is mined and failed and has cost one fee.
+      The task does not send it again (item 10). On the other coins a
+      refused refund is never mined, so the task sends its bytes again
+      until a host knows it.
+    - TRON is confirmed but not sent again. Its transaction expires 60 seconds
+      after the head block it was built on, so its recorded bytes are of no
+      use later. The task logs nothing about a TRON refund that is not mined
+      while the payment is unspent. A new one needs another call of
+      `recover_funds_of_swap`. That call does not look at the recorded
+      refund: it signs a new one as soon as its read of the payment says "not
+      refunded". The contract accepts one of the two, and the other can cost
+      its fee. The task confirms the entry of the one that was mined. The
+      entry of the other stays unconfirmed, with the warning of item 10 for a
+      payment spent by another transaction.
+    - QRC20 is confirmed but not sent again either, since this record keeps no
+      rebroadcast for it.
+    - A manual refund that paid the node's persistent key cannot be checked
+      by the task, which reads with the swap's own key. After four rounds in
+      a row that end in an error, the task writes one WARN per node run for
+      that entry, then keeps waiting. The entry stays out of
+      `recovered_later`.
+    - The task makes no claim.
+    - `recoverable` is read from the saved swap alone, so it stays `true`
+      after item 9 has confirmed the refund. `recovered_later` tells the
+      refund apart.
+    - A swap of version two is not covered.
+
+**T83.** *A refund sent on one host's answer.* Over scripted nodes, both by
+`recover_funds_of_swap` and by the refund step at its end:
+- **Single answer:** two listed hosts of which one answers, and a list too
+  short for R100 with its one host, send the refund. The entry has the member
+  and the warning is logged.
+- **Undetermined, nothing sent:** answers that differ, a trusted node that does
+  not answer, and no answer at all. Also a single answer of "spent",
+  "refunded" or "not sent", and a host that shows the payment spent or
+  refunded but fails to give the spending transaction, beside a host that
+  answers "not spent".
+- **Maker:** a maker whose look at the taker payment has a single answer sends
+  nothing.
+- **Unchanged:** a claim step with a single answer, and an attempt whose reads
+  all agree, which has no member.
+- **The run:** it ends with its refund-failed event naming the transaction, and
+  the swap stays recoverable. `recovered_later` is absent until the
+  confirmation.
+- **The scope:** a read of another future polled on the same thread while the
+  attempt waits is not relaxed.
+- **The task:**
+  - it sets `confirmed_at` only on an agreed confirmation, at one
+    confirmation whatever the swap's count, and then `recovered_later`
+    appears;
+  - it warns once after four checks in a row that end in an error;
+  - it confirms an EVM entry on an agreed read of the contract that shows
+    the own payment refunded without its log;
+  - it sends the bytes again when no host knows them;
+  - it leaves a mined and failed EVM refund alone after one warning;
+  - it warns once on a payment spent by another transaction;
+  - of two TRON refunds of one payment it confirms the mined one only;
+  - it skips an entry past 30 days, and waits for a coin that is not enabled;
+  - it finds its entries again after a restart;
+  - it never builds a transaction.
+- **EVM:** an EVM coin whose list is too short asks its one host.
+- **TRON:** a manual refund hands its transaction over before the broadcast
+  request, and a claim hands nothing over. A call ended by its bound leaves an
+  `unknown` entry with the transaction, and the task confirms it.
+
 > **Status note (2026-11-27, Reloaded-original, clean side; maintainer
 > decision of 2026-11-27).** The confirmation wait of an EVM coin under
 > the agreed-reads policy is agreed by two nodes for every caller. The
@@ -3284,6 +3489,11 @@ restart.*
 > decisions of 2026-12-15).** An entry can hold `confirmed_at`, and a claim
 > that is final changes its entry, found by its transaction: the status note
 > of 2026-12-18 at the end of §51.6M, item 7. No sentence above is changed.
+
+> **Status note (2026-12-19, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** An entry can hold `sent_on_one_host`, and a
+> refund entry can get `confirmed_at`: the status note of 2026-12-19 at the
+> end of §51.6G, items 6, 9 and 10. No sentence above is changed.
 
 **R103.** *An attempt runs to its end.* Once an attempt has begun it runs to
 its end, within the total bound of R39.5.5, and writes its entry whether or
@@ -3867,6 +4077,11 @@ transaction). Outside a recovery attempt the two paths behave as before.
    of the entry as written.
 7. For a send path that is not covered, R101 holds unchanged: one entry at
    the end of the attempt, `accepted` or `unknown`.
+
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-21).** The refund of a TRON coin is not a covered path,
+> yet it writes the entry of item 1 before its broadcast: the status note of
+> 2026-12-19 at the end of §51.6G, item 6. No sentence above is changed.
 
 The values of `broadcast` are now `none`, `sending`, `accepted`, `refused`,
 `unknown` and `found` (R117).
@@ -4807,6 +5022,13 @@ maker's `STAGE-CONFIRM-SPEND` (R133).
 > third status note of 2026-12-20 at the end of §51.6M (the fee raise). The
 > resend of this rule is unchanged.
 
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** A UTXO-based coin with the setting
+> `claim_replaceable` also gets such replacements, out of the claimed
+> amount: the status note of 2026-12-21 at the end of §51.6M. The resend of
+> this rule is unchanged, and on such a coin it is built replaceable with
+> the lock time 0.
+
 **R131.** *How the taker's stage ends (Reloaded-own).*
 
 1. *Confirmed.* The stage emits `MakerPaymentSpendConfirmed` and goes to
@@ -5164,6 +5386,14 @@ current claim again. Those coins are:
 > decisions of 2026-12-19).** On an EVM coin a claim that is not mined gets
 > replacements with a higher fee under its nonce (the third status note of
 > 2026-12-20 at the end of §51.6M). The UTXO-based coins keep this rule.
+
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19).** On a UTXO-based coin with the setting
+> `claim_replaceable` a raise that is due runs in the place of the
+> broadcast; between raises the broadcast sends the newest variant of the
+> claim, and when a raise sends nothing this rule goes on at its own
+> pace: the status note of 2026-12-21 at the end of §51.6M. The other
+> UTXO-based coins keep this rule as written.
 
 **R139.** *The maker's manual recovery may send again a claim that was mined
 and failed (Reloaded-own; decision LKO).* This rule adds one exception to
@@ -6140,6 +6370,94 @@ without the read of R141, R145 excepted.
 >
 > No message between the two nodes changes and no event type is added. The
 > reference was not checked for this note. Test row T86.
+
+> **Status note (2026-12-21, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-19 and 2026-12-21).** *The fee of a pending claim
+> is raised on UTXO-based coins that are marked for it.* The third status
+> note of 2026-12-20 above applies to such a coin with the following items;
+> on every other UTXO-based coin nothing changes.
+>
+> 1. *Which coins.* A UTXO coin entry may carry the setting
+>    `claim_replaceable`, a JSON boolean; absent or `null` means false, and
+>    any other value refuses the coin's activation. `true` refuses the
+>    activation of KMD, whose claim carries a lock time for its interest,
+>    and of a coin of the BCH protocol type. The setting acts only on the
+>    claims built by the common UTXO claim path (the standard UTXO coins and
+>    QTUM as a UTXO coin); z-coins, SLP tokens and QRC20 tokens build their
+>    claims elsewhere and are not changed. No coins file entry is changed.
+> 2. *The claim.* On a coin with the setting every claim of a legacy swap
+>    (the first one, the resend of R130, a new claim after a refused fee,
+>    the claim of the manual recovery, and every replacement) carries the
+>    input sequence `0xfffffffd`, which signals replaceability (BIP 125),
+>    and the lock time 0. The claim branch of the HTLC script has no time
+>    lock, so the counterparty validates nothing new. Refunds and payments
+>    keep the final sequence and their lock time.
+> 3. *The replacement.* It spends the same payment output with the same
+>    script data, key, sequence and lock time 0, to the same single output
+>    of the node's address; only the output value is lower. Its fee is the
+>    largest of: the base raised by 10 %, rounded up; the base plus the
+>    coin's minimum relay rate (1 base unit per byte where the coin has
+>    none) for the replacement's size (BIP 125 rule 4); the coin's current
+>    fee for that size; and the minimum a node named when it last refused a
+>    replacement or a broadcast of R138 for the fee. The base is the
+>    largest fee among the swap's variants, or the fee of a refused
+>    replacement, whichever is larger. The size is taken with the longest
+>    signature.
+> 4. *The cap.* A replacement never pays more than 10 % of the value of the
+>    payment output, and its output never falls below the coin's dust
+>    limit (maintainer's decision of 2026-12-21). When the fee of item 3 is
+>    above that, one replacement at exactly the cap is sent, if the cap is
+>    enough: it covers a named minimum, and it also covers the base plus
+>    the rule-4 fee, or, while the backend holds no variant, is above the
+>    base. Otherwise nothing is sent and one warning per run names the swap
+>    and the coin. Raising does not end: each later raise computes the fee
+>    anew, without the earlier refusals, so that the claim follows when the
+>    fees fall. The first claim of a swap is built as before; this cap does
+>    not apply to it.
+> 5. *The claim's output spent first.* After the look and before each
+>    raise the output of every variant of this run is checked. When the
+>    node's record of recently spent outputs shows one spent, nothing is
+>    sent and raising ends for the run with one info line: the transaction
+>    that spends it carries the claim. When the backend holds a variant and
+>    does not list its output as unspent, nothing is sent that time; the
+>    two answers can come from different servers, so the next raise checks
+>    again. The absence of the output of a variant that the backend does
+>    not hold proves nothing. An answer that cannot be read sends nothing
+>    that time. The node's record stays locked from its check until the
+>    broadcast is answered, so that no send of the node takes the output in
+>    between.
+> 6. *Answers of the node.* Taken, or already known: sent. A refusal for
+>    the fee that names a higher minimum: one more replacement at once that
+>    pays it, under the same cap, unless the coin's retry for the node's
+>    minimum is off; a second refusal, or one without a minimum, waits for
+>    the next raise. Missing or spent inputs: nothing more is sent, the
+>    next look decides. A pending claim that does not signal
+>    replaceability (sent before the setting was on), or a held spend of
+>    the payment output with this swap's key that is not of the claim's
+>    shape, is not replaced: raising ends for the run with one info line.
+>    Any other answer: nothing more is sent.
+> 7. *The look.* On these coins the look also sees a claim that is not
+>    mined. A spend with the swap's secret that is not mined is kept as a
+>    variant of the claim and the raise goes on; raising stops when a
+>    variant of the claim has a confirmation. A refund ends the stage as
+>    before.
+> 8. *R138 and the raise.* When a raise is due after a look that agreed on
+>    the payment, it runs in the place of the broadcast of R138; between
+>    raises R138 broadcasts the newest variant, and a read ends at the
+>    earlier of the two times. When the raise broadcast nothing, the
+>    broadcast of R138 follows at its own pace. The taker's broadcast also
+>    follows a look without an agreed answer, as R138 has it, and nothing
+>    is replaced then. When the servers refuse the taker's broadcast for
+>    the fee, the claim is replaced as in item 3, not built anew. This
+>    holds also after raising has ended for the run, with one attempt per
+>    refused broadcast and every check above; a broadcast that followed a
+>    raise in the same step only records the minimum the node named.
+>    The maker's refused broadcast also only records that minimum, for the
+>    next raise; after raising has ended the maker sends no replacement.
+>
+> The trace and the restart are those of item 6 of the third status note
+> of 2026-12-20. No message between the two nodes changes and no event type
+> is added. The reference was not checked for this note. Test row T87.
 
 ## 51.7 Bound Message Contract
 
@@ -8547,6 +8865,46 @@ node and clock, for both roles where the stage has the step:
    adopted; the taker's failure limit counts failures only;
 8. a TRON coin and the coins that do not raise behave as before.
 
+**T87.** *The fee of a pending claim is raised on UTXO-based coins that are
+marked for it (the status note of 2026-12-21 at the end of §51.6M).* With a
+scripted coin, backend and clock, for both roles where the stage has the
+step:
+
+1. the setting: absent or false builds the claim final with its lock time
+   and raises nothing; true builds every claim with the sequence
+   `0xfffffffd` and the lock time 0; a value that is not a boolean, and
+   true on KMD or on a coin of the BCH protocol type, refuse the
+   activation; a refund keeps the final sequence and its lock time;
+2. the replacement changes only the output value; its fee is the largest
+   of the step of 10 %, the rule-4 minimum, the current fee and a minimum
+   a node named;
+3. the cap: a higher fee becomes exactly the cap where that is enough, and
+   nothing is sent where it is not, with one warning per run; a later raise
+   goes through when the fees have fallen; no replacement pays more than 10 %
+   or leaves less than the dust limit, the immediate second one included;
+4. the claim's output spent first: spent in the node's record sends nothing
+   and ends raising for the run; absent from the unspent list for any
+   variant the backend holds sends nothing that time; a backend that holds
+   only an older variant, or none, lets the raise go on; an unreadable
+   answer sends nothing that time; a send of the node waits until the
+   replacement is answered;
+5. node answers: taken or already known counts as sent; a named minimum is
+   paid by one immediate second replacement, and a second refusal waits; a
+   named minimum from a refused broadcast reaches the next replacement, in
+   both roles; a pending claim that does not signal replaceability or is of
+   another shape ends raising for the run; missing or spent inputs and any
+   other answer send nothing more; a mined variant ends the replacement;
+6. a look that finds the pending claim goes on to the raise; a due raise
+   runs in the place of the broadcast; a raise that sent nothing leaves the
+   broadcast at R138's pace, for both roles; between raises the newest
+   variant is broadcast; reads end at the earlier of the two times; a taker
+   with only undetermined looks broadcasts and never replaces;
+7. the taker's refusal for the fee replaces the claim on a coin with the
+   setting, also once after raising has ended, and builds a new one on a
+   coin without it; a restart starts from the newest variant;
+8. a coin without the setting and the coins that do not raise behave as
+   before.
+
 ## 51.13 Deferred Work
 
 **D1.** *Migration of the legacy machines onto the chapter-14 runtime.*
@@ -9545,6 +9903,14 @@ reference rows alike.
   maintainer's decisions of 2026-12-19 and rests on chapter 35 and on this
   repository's code. It takes no reference input and no forbidden-class input
   and changes no sentence of the chapter.
+- *Clean-side addition of 2026-12-19 (PR #678):* the status note of
+  that date at the end of §51.6G (a refund sent on one host's answer), the
+  notes of that date at the end of §51.6D and after R102 and the note of
+  2026-12-21 after R115 item 7 that point at it, and the test row T83.
+  Reloaded-original; they record the maintainer's
+  decisions of 2026-12-19 to 2026-12-21 and rest on this repository's
+  code. They take no reference input and no forbidden-class input and
+  change no sentence of the chapter.
 - *Clean-side addition of 2026-12-20 (PR #675):* the status note of that
   date under R100 (an undetermined read of the secret from a found spend),
   the note of that date after R128 item 4 that points at it, and the test row
@@ -9588,3 +9954,10 @@ reference rows alike.
   decisions of 2026-12-19 and 2026-12-21 and rest on this repository's
   code. They take no reference input and no forbidden-class input and
   change no sentence of the chapter.
+- *Clean-side addition of 2026-12-21 (PR #688):* the status note of that
+  date at the end of §51.6M (the fee of a pending claim is raised on
+  UTXO-based coins that are marked for it), the notes of that date after
+  R130 and R138 that point at it, and the test row T87. Reloaded-original;
+  they record the maintainer's decisions of 2026-12-19 and 2026-12-21 and
+  rest on this repository's code. They take no reference input and no
+  forbidden-class input and change no sentence of the chapter.
