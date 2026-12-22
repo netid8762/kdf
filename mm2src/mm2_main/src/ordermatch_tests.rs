@@ -8051,22 +8051,22 @@ mod tendermint_saved_orders {
     }
 
     /// A node whose storage holds saved orders. The P2P channel records what the node publishes.
-    struct Restart {
-        ctx: MmArc,
-        p2p_rx: mpsc::Receiver<AdexBehaviourCmd>,
-        dbdir: std::path::PathBuf,
+    pub(super) struct Restart {
+        pub(super) ctx: MmArc,
+        pub(super) p2p_rx: mpsc::Receiver<AdexBehaviourCmd>,
+        pub(super) dbdir: std::path::PathBuf,
     }
 
     impl Restart {
-        fn new(coins_conf: Json) -> Restart { Restart::with_conf(json::json!({ "coins": coins_conf })) }
+        pub(super) fn new(coins_conf: Json) -> Restart { Restart::with_conf(json::json!({ "coins": coins_conf })) }
 
-        fn with_conf(conf: Json) -> Restart {
+        pub(super) fn with_conf(conf: Json) -> Restart {
             let dbdir = std::env::temp_dir().join(format!("kdf-untradable-saved-orders-{}", Uuid::new_v4()));
             Restart::in_dir(conf, dbdir)
         }
 
         /// A node on `dbdir`, which may hold the orders another node has saved.
-        fn in_dir(mut conf: Json, dbdir: std::path::PathBuf) -> Restart {
+        pub(super) fn in_dir(mut conf: Json, dbdir: std::path::PathBuf) -> Restart {
             conf["dbdir"] = json::json!(dbdir.to_str().unwrap());
             let ctx = MmCtxBuilder::new()
                 .with_conf(conf)
@@ -8085,7 +8085,7 @@ mod tendermint_saved_orders {
             Restart { ctx, p2p_rx, dbdir }
         }
 
-        fn save(&self, makers: &[&MakerOrder], takers: &[&TakerOrder]) {
+        pub(super) fn save(&self, makers: &[&MakerOrder], takers: &[&TakerOrder]) {
             for order in makers {
                 block_on(save_my_new_maker_order(self.ctx.clone(), order)).unwrap();
             }
@@ -8094,9 +8094,9 @@ mod tendermint_saved_orders {
             }
         }
 
-        fn octx(&self) -> Arc<OrdermatchContext> { OrdermatchContext::from_ctx(&self.ctx).unwrap() }
+        pub(super) fn octx(&self) -> Arc<OrdermatchContext> { OrdermatchContext::from_ctx(&self.ctx).unwrap() }
 
-        fn activate(&self, tickers: &[&str]) {
+        pub(super) fn activate(&self, tickers: &[&str]) {
             let coins_ctx = CoinsContext::from_ctx(&self.ctx).unwrap();
             for ticker in tickers {
                 block_on(coins_ctx.add_coin(MmCoinEnum::Test(TestCoin::new(ticker)))).unwrap();
@@ -8104,7 +8104,7 @@ mod tendermint_saved_orders {
         }
 
         /// The ordermatch messages published since the last call.
-        fn published(&mut self) -> Vec<new_protocol::OrdermatchMessage> {
+        pub(super) fn published(&mut self) -> Vec<new_protocol::OrdermatchMessage> {
             let mut out = Vec::new();
             while let Ok(cmd) = self.p2p_rx.try_recv() {
                 if let AdexBehaviourCmd::PublishMsg { msg, .. } | AdexBehaviourCmd::PublishMsgFrom { msg, .. } = cmd {
@@ -8157,7 +8157,7 @@ mod tendermint_saved_orders {
     }
 
     /// The created-order announcements among the published messages, by order.
-    fn announced(published: &[new_protocol::OrdermatchMessage]) -> Vec<Uuid> {
+    pub(super) fn announced(published: &[new_protocol::OrdermatchMessage]) -> Vec<Uuid> {
         published
             .iter()
             .filter_map(|message| match message {
@@ -8168,7 +8168,7 @@ mod tendermint_saved_orders {
     }
 
     /// The creations and cancellations of the order among the published messages, in order.
-    fn life_of(published: &[new_protocol::OrdermatchMessage], uuid: &Uuid) -> Vec<&'static str> {
+    pub(super) fn life_of(published: &[new_protocol::OrdermatchMessage], uuid: &Uuid) -> Vec<&'static str> {
         published
             .iter()
             .filter_map(|message| match message {
@@ -8185,14 +8185,14 @@ mod tendermint_saved_orders {
             .collect()
     }
 
-    fn count_of(
+    pub(super) fn count_of(
         published: &[new_protocol::OrdermatchMessage],
         kind: fn(&new_protocol::OrdermatchMessage) -> bool,
     ) -> usize {
         published.iter().filter(|message| kind(message)).count()
     }
 
-    fn is_reserved(message: &new_protocol::OrdermatchMessage) -> bool {
+    pub(super) fn is_reserved(message: &new_protocol::OrdermatchMessage) -> bool {
         matches!(message, new_protocol::OrdermatchMessage::MakerReserved(_))
     }
 
@@ -8201,7 +8201,7 @@ mod tendermint_saved_orders {
     }
 
     /// A maker order as `setprice` leaves it: the confirmation settings are set, so it can be announced.
-    fn announceable(base: &str, rel: &str) -> MakerOrder {
+    pub(super) fn announceable(base: &str, rel: &str) -> MakerOrder {
         MakerOrder {
             conf_settings: Some(OrderConfirmationsSettings::default()),
             min_base_vol: 1.into(),
@@ -8228,11 +8228,11 @@ mod tendermint_saved_orders {
     }
 
     /// A request that matches the maker order.
-    fn request_for(order: &MakerOrder) -> TakerRequest { taker(&order.base, &order.rel).request }
+    pub(super) fn request_for(order: &MakerOrder) -> TakerRequest { taker(&order.base, &order.rel).request }
 
     /// The balance and fee answers the maintenance pass and the balance handler read from a test coin. Every
     /// balance read is recorded by ticker.
-    fn mock_balance(spendable: &'static str) -> Arc<Mutex<Vec<String>>> {
+    pub(super) fn mock_balance(spendable: &'static str) -> Arc<Mutex<Vec<String>>> {
         use coins::{CoinBalance, TradeFee};
         let reads = Arc::new(Mutex::new(Vec::new()));
         let log = reads.clone();
@@ -8504,13 +8504,13 @@ mod tendermint_saved_orders {
 
     /// The coins of the tests that run the check on active coins: three plain entries and one flagged
     /// wallet-only. A test coin answers the wallet-only question from its entry, as most coins do.
-    fn conf_with_a_wallet_only_test_coin() -> Json {
+    pub(super) fn conf_with_a_wallet_only_test_coin() -> Json {
         json::json!([{ "coin": "BASE" }, { "coin": "REL" }, { "coin": "OTHER" }, { "coin": "WONLY", "wallet_only": true }])
     }
 
-    const TEST_COINS: [&str; 4] = ["BASE", "REL", "OTHER", "WONLY"];
+    pub(super) const TEST_COINS: [&str; 4] = ["BASE", "REL", "OTHER", "WONLY"];
 
-    fn add_maker(node: &Restart, order: &MakerOrder) {
+    pub(super) fn add_maker(node: &Restart, order: &MakerOrder) {
         node.octx()
             .maker_orders_ctx
             .lock()
@@ -10812,7 +10812,11 @@ mod tendermint_saved_orders {
                     MockResult::Return(Box::new(futures01::future::result(MmError::err(error))))
                 });
             }
-            let mut node = Restart::new(conf_with_a_wallet_only_test_coin());
+            // A balance that cannot be read cancels an order only with `keep_order_on_failed_read` off.
+            let mut node = Restart::with_conf(json::json!({
+                "coins": conf_with_a_wallet_only_test_coin(),
+                "keep_order_on_failed_read": false,
+            }));
             node.activate(&TEST_COINS);
             let orders = [announceable("BASE", "REL"), announceable("BASE", "REL")];
             node.save(&[&orders[0], &orders[1]], &[]);
@@ -12605,7 +12609,9 @@ mod tendermint_saved_orders {
             let listed = block_on(my_orders).unwrap();
             assert_eq!(listed.maker_orders.keys().collect::<Vec<_>>(), vec![&uuid]);
             assert!(listed.taker_orders.is_empty());
-            assert!(matches!(block_on(status), Ok(OrderStatusResponse::Maker(order, None)) if order.uuid == uuid));
+            assert!(
+                matches!(block_on(status), Ok(OrderStatusResponse::Maker(order, None, None)) if order.uuid == uuid)
+            );
         }
 
         /// `my_orders` that waits for the lock of a maker order does not hold the taker orders meanwhile.
@@ -12653,6 +12659,8 @@ fn ordermatch_ctx_without_worker() -> (Arc<OrdermatchContext>, mpsc::UnboundedRe
         taker_conversions: Default::default(),
         evidence_pause: Default::default(),
         chain_pause: Default::default(),
+        claim_fee_minimum: Default::default(),
+        failed_read_keep: Default::default(),
         orderbook_tickers: Default::default(),
         original_tickers: Default::default(),
     };
@@ -15711,13 +15719,19 @@ mod t60_7_maker_balance_watch_tests {
         )]);
         assert!(!ordermatch_ctx.maker_orders_ctx.lock().contains_key(&too_small.uuid));
 
-        // A balance read that fails cancels the order as well.
+        // A balance read that fails leaves the order stored and unannounced: `keep_order_on_failed_read` is on by
+        // default. With the switch off it cancels the order, as in the reference (`failed_read_keep_tests`).
         probe.script(&[None]);
         let unreadable = own_order("BASE", "REL", "10", "1");
         store(&ctx, &unreadable);
         block_on(reconcile_missing_own_maker_orders(&ctx, &ordermatch_ctx));
-        assert!(!ordermatch_ctx.maker_orders_ctx.lock().contains_key(&unreadable.uuid));
+        assert!(ordermatch_ctx.maker_orders_ctx.lock().contains_key(&unreadable.uuid));
         assert_eq!(published(&mut p2p_rx), 0);
+        assert_eq!(
+            cancelled.lock().unwrap().len(),
+            1,
+            "only the order of the balance too small"
+        );
     }
 
     /// A coin that is only activated, or only appears as rel, is never polled.
@@ -16683,7 +16697,7 @@ mod t12_7_order_lock_io_tests {
     use crate::mm2::database::my_orders::CREATE_MY_ORDERS_TABLE;
     use crate::mm2::lp_ordermatch::my_orders_storage::{write_maker_order_state, MyOrdersError};
     use crate::mm2::lp_ordermatch::order_write_gate::PublishedState;
-    use coins::{BalanceError, CoinsContext, MarketCoinOps, MmCoinEnum, TradeFee};
+    use coins::{CoinBalance, CoinsContext, MarketCoinOps, MmCoinEnum, TradeFee};
     use futures::future::poll_fn;
     use futures::{FutureExt, TryFutureExt};
     use std::future::Future;
@@ -17086,11 +17100,9 @@ mod t12_7_order_lock_io_tests {
     fn t7_reconciliation_cancel_deletes_outside_the_lock() {
         let node = Node::new();
         let (order, handle) = node.add_order(false, false);
-        TestCoin::my_balance.mock_safe(|_| {
-            MockResult::Return(Box::new(futures01::future::result(MmError::err(
-                BalanceError::Transport("down".to_owned()),
-            ))))
-        });
+        // A balance that supports less than the order's minimum of 1 cancels it (CRD ch.60 R60.4.6 item 5).
+        TestCoin::my_balance
+            .mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(bd("0.5"))))));
         let probe = mock_delete_probing(handle);
 
         block_on(reconcile_missing_own_maker_orders(&node.ctx, &node.ordermatch_ctx()));
@@ -20749,7 +20761,7 @@ mod maker_publication_tests {
     pub(super) fn update_price(ctx: &MmArc, order: &MakerOrder, price: i64) {
         let mut message = MakerOrderUpdated::new(order.uuid);
         message.with_new_price(ratio(price));
-        maker_order_updated_p2p_notify(ctx.clone(), order.orderbook_topic(), message, None);
+        maker_order_updated_p2p_notify(ctx.clone(), order, message);
     }
 
     fn pending(ctx: &MmArc) -> usize {
@@ -25047,3 +25059,11 @@ mod t51_lock_duration_orderbook_ticker_tests {
         }
     }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/claim_fee_minimum_tests.rs"]
+mod claim_fee_minimum_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_ordermatch/failed_read_keep_tests.rs"]
+mod failed_read_keep_tests;

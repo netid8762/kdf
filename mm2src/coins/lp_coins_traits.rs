@@ -1,4 +1,5 @@
 use super::*;
+use crate::claim_fee_limit::ClaimFeeLimit;
 use keys::Public;
 
 /// The answer of [`SwapOps::check_payment_pays_htlc`].
@@ -286,6 +287,13 @@ pub trait SwapOps {
     /// and the lag of the solidified state that a look reads. The taker's confirm stage signs a new claim only after
     /// a look that agrees the payment is unspent, and at least this long after it signed the last claim. `None`, the default, for every other coin.
     fn claim_expiry_bound_secs(&self) -> Option<u64> { None }
+
+    /// For a coin whose transactions expire, a TRON coin: until when, in unix milliseconds, the recorded refund
+    /// `tx_hex` still blocks a new refund at the local time `now_ms`, or `None` when it does not (the bytes are not a
+    /// transaction of this coin, the refund can no longer be mined, or the time left is longer than a refund can
+    /// wait for). A repeated recovery signs no new refund before that time (CRD ch.51, status note of 2026-12-22
+    /// after R117). `None`, the default, for every other coin.
+    fn recorded_refund_blocks_until_ms(&self, _tx_hex: &[u8], _now_ms: u64) -> Option<u64> { None }
 
     fn send_taker_refunds_payment(
         &self,
@@ -797,33 +805,46 @@ pub trait WatcherOps {
     /// Whether this coin supports being monitored by watcher nodes.
     fn is_supported_by_watchers(&self) -> bool { false }
 
-    /// Watcher-specific taker fee validation (retrieves tx from chain by hash).
+    /// The watcher's check of the taker fee (CRD ch.09 R10b, §9.10B B3): one fetch of the fee transaction by its
+    /// identifier, then the checks of R10b. No amount is checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the check; every answer of the chain is a [`WatcherAnswer`].
     fn watcher_validate_taker_fee(
         &self,
         _input: WatcherValidateTakerFeeInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<()>, Error = String> + Send> {
         Box::new(futures01::future::err(
             "watcher_validate_taker_fee not supported".into(),
         ))
     }
 
-    /// Watcher-specific taker payment validation (checks script, amounts, confirmations).
+    /// The watcher's check of the taker payment (CRD ch.09 §9.10A item 1, §9.10B B3): one fetch of the payment by its
+    /// identifier. On a pass it returns the fetched payment, which the spend search takes. No amount is checked.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the check; every answer of the chain is a [`WatcherAnswer`].
     fn watcher_validate_taker_payment(
         &self,
         _input: WatcherValidatePaymentInput,
-    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+    ) -> Box<dyn Future<Item = WatcherAnswer<TransactionEnum>, Error = String> + Send> {
         Box::new(futures01::future::err(
             "watcher_validate_taker_payment not supported".into(),
         ))
     }
 
-    /// Create a preimage transaction that spends the maker payment (watcher executes on success).
+    /// Builds and signs the claim template of the maker payment (CRD ch.09 §9.10A item 3): `maker_pub` is the
+    /// maker's key, the refunding side of the maker payment's HTLC, and `htlc_privkey` the private key of the swap's
+    /// HTLC key pair on this coin, the claiming side. The template is never broadcast.
     fn create_maker_payment_spend_preimage(
         &self,
         _maker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
         _secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         Box::new(futures01::future::err(TransactionErr::Plain(
@@ -831,13 +852,16 @@ pub trait WatcherOps {
         )))
     }
 
-    /// Create a preimage transaction that refunds the taker payment (watcher executes on timeout).
+    /// Builds and signs the refund template of the taker payment (CRD ch.09 §9.10A item 3): `maker_pub` is the
+    /// maker's key, the claiming side of the taker payment's HTLC, and `htlc_privkey` the private key of the swap's
+    /// HTLC key pair on this coin, the refunding side. The template is never broadcast.
     fn create_taker_payment_refund_preimage(
         &self,
         _taker_payment_tx: &[u8],
         _time_lock: u32,
         _maker_pub: &[u8],
         _secret_hash: &[u8],
+        _htlc_privkey: &[u8],
         _swap_unique_data: &[u8],
     ) -> TransactionFut {
         Box::new(futures01::future::err(TransactionErr::Plain(
@@ -845,17 +869,59 @@ pub trait WatcherOps {
         )))
     }
 
-    /// Watcher search for how a swap tx was spent (by secret reveal or by refund).
+    /// Puts `secret` into the claim template (CRD ch.09 §9.10A item 4) and returns the transaction to broadcast.
+    ///
+    /// # Errors
+    ///
+    /// Fails for a coin without claim templates and for a template the coin cannot use; the text carries neither the
+    /// secret nor the template's signature.
+    fn watcher_insert_secret_into_claim(&self, _claim_template: &[u8], _secret: &[u8; 32]) -> Result<Vec<u8>, String> {
+        Err("watcher_insert_secret_into_claim not supported".into())
+    }
+
+    /// The watcher's search for a spend of the taker payment (CRD ch.09 §9.10A item 2.2, §9.10B B3): one attempt.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the coin cannot search, for a spend that selects neither branch, and for a lookup that failed and
+    /// is not an undetermined read; a failure is never "not spent".
     async fn watcher_search_for_swap_tx_spend(
         &self,
-        _time_lock: u32,
-        _other_pub: &[u8],
-        _secret_hash: &[u8],
-        _tx: &[u8],
-        _search_from_block: u64,
-    ) -> Result<Option<FoundSwapTxSpend>, String> {
+        _input: WatcherSearchForSwapTxSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
         Err("watcher_search_for_swap_tx_spend not supported".into())
     }
+
+    /// The watcher's fetch of the maker payment by its identifier (CRD ch.09 §9.10A items 2.4 and 9, §9.10B B8): one
+    /// attempt, found, not yet or undetermined.
+    ///
+    /// # Errors
+    ///
+    /// Fails only when the coin cannot run the fetch.
+    async fn watcher_fetch_maker_payment(
+        &self,
+        _maker_payment_hash: [u8; 32],
+    ) -> Result<WatcherAnswer<TransactionEnum>, String> {
+        Err("watcher_fetch_maker_payment not supported".into())
+    }
+
+    /// The watcher's search for any spend of the maker payment (CRD ch.09 §9.10A item 2.4, §9.10B B8): one attempt,
+    /// with the answers of [`WatcherOps::watcher_search_for_swap_tx_spend`].
+    ///
+    /// # Errors
+    ///
+    /// As [`WatcherOps::watcher_search_for_swap_tx_spend`].
+    async fn watcher_search_for_maker_payment_spend(
+        &self,
+        _input: WatcherSearchMakerPaymentSpendInput<'_>,
+    ) -> Result<WatcherSpendSearch, String> {
+        Err("watcher_search_for_maker_payment_spend not supported".into())
+    }
+
+    /// Whether the coin can serve the watcher's lookups of a transaction by its identifier (CRD ch.09 §9.10B, status
+    /// note of 2026-12-22); the watcher's admission asks it for both coins of a payload. A coin without the
+    /// detection answers that it cannot, so it never passes the admission by default.
+    async fn watcher_tx_index(&self) -> WatcherTxIndex { WatcherTxIndex::NotKept(WatcherTxIndexGap::NoDetection) }
 }
 /// Operations that coins have independently from the MarketMaker.
 /// That is, things implemented by the coin wallets or public coin services.
@@ -1262,6 +1328,21 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
     /// for a coin whose HTLC spend fee is paid out of the HTLC value. `Ok(None)` means the coin is not covered
     /// by the pre-trade spend-safety check, which is the default.
     async fn spend_safe_amount(&self) -> MmResult<Option<MmNumber>, SpendSafeAmountError> { Ok(None) }
+
+    /// Whether [`MmCoin::claim_fee_limit`] gives this coin a limit under the node's multiple `node_multiple`. It
+    /// sends no request. The default is `false`: the coin has none.
+    fn claim_fee_limit_applies(&self, _node_multiple: u64) -> bool { false }
+
+    /// Plan `swap-minimum-for-claim-fee`: the least amount of this coin that an own maker order offers, a multiple of
+    /// the fee of a claim (the coin's own multiple, or `node_multiple`). `Ok(None)` means the coin has no such limit,
+    /// which is the default. The answer tells a real estimate of the fee rate from the default one.
+    ///
+    /// # Errors
+    ///
+    /// The fee could not be read; what the caller knows from an earlier reading stays valid.
+    async fn claim_fee_limit(&self, _node_multiple: u64) -> MmResult<Option<ClaimFeeLimit>, SpendSafeAmountError> {
+        Ok(None)
+    }
 
     /// Get fee to be paid per 1 swap transaction
     fn get_trade_fee(&self) -> Box<dyn Future<Item = TradeFee, Error = String> + Send>;

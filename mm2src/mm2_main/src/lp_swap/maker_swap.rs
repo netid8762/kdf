@@ -32,9 +32,9 @@ use super::{broadcast_my_swap_status, broadcast_swap_message_every, check_other_
             TransactionIdentifier, WAIT_CONFIRM_INTERVAL};
 use crate::mm2::lp_dispatcher::{DispatcherContext, LpEvents};
 use crate::mm2::lp_network::subscribe_to_topic;
-use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, raised_default_for_check,
-                                raised_default_min_volume_term, swap_key_mismatch, untradable_coin_ticker,
-                                MakerOrderBuilder, OrderConfirmationsSettings};
+use crate::mm2::lp_ordermatch::{check_pre_trade_spend_safety, maker_min_for_check, order_claim_fee_limit,
+                                raised_default_for_check, raised_default_min_volume_term, swap_key_mismatch,
+                                untradable_coin_ticker, MakerOrderBuilder, OrderConfirmationsSettings};
 use crate::mm2::lp_swap::{broadcast_p2p_tx_msg, retried_refund_rejection, tx_helper_topic, NON_FINAL_REFUND_RETRY_SECS};
 use crate::mm2::MM_VERSION;
 use coins::one_host_refund::{within, OneHostScope};
@@ -4382,8 +4382,24 @@ pub async fn maker_swap_trade_preimage(
             (!req.max).then_some(&req.volume),
         )
     });
+    // Plan `swap-minimum-for-claim-fee`, part 1: the preview refuses what `setprice` refuses, a volume below the least
+    // one for the claim fee of the coins; a `max` preview once its volume is known.
+    let claim_fee_limit = order_claim_fee_limit(ctx, &base_coin, &rel_coin, &req.price)
+        .await
+        .map_to_mm(TradePreimageRpcError::from)?;
+    if let (false, Some(limit)) = (req.max, &claim_fee_limit) {
+        limit.check_volume(&req.volume).map_to_mm(TradePreimageRpcError::from)?;
+    }
+    let min_volume_checked = maker_min_for_check(
+        &base_coin,
+        &rel_coin,
+        &req.price,
+        min_volume_checked,
+        claim_fee_limit.as_ref(),
+    );
     // CRD ch.60 R60.6.7 item 3: the preview applies the pre-trade spend-safety check of an order with the
-    // default minimum volume, as the order the preview describes would carry.
+    // default minimum volume, as the order the preview describes would carry; where a limit applies, at the effective
+    // minimum.
     check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, min_volume_checked, &req.price)
         .await
         .map_to_mm(TradePreimageRpcError::from)?;
@@ -4408,8 +4424,12 @@ pub async fn maker_swap_trade_preimage(
         }
         req.volume
     };
+    if let (true, Some(limit)) = (req.max, &claim_fee_limit) {
+        limit.check_volume(&volume).map_to_mm(TradePreimageRpcError::from)?;
+    }
     if let (true, Some(term)) = (req.max, raised_default_term.as_ref()) {
         let capped = raised_default_for_check(&base_coin, &rel_coin, &req.price, term, Some(&volume));
+        let capped = maker_min_for_check(&base_coin, &rel_coin, &req.price, capped, claim_fee_limit.as_ref());
         check_pre_trade_spend_safety(ctx, &base_coin, &rel_coin, capped, &req.price)
             .await
             .map_to_mm(TradePreimageRpcError::from)?;
@@ -10267,6 +10287,62 @@ mod maker_swap_tests {
                 std::fs::remove_dir_all(dbdir).ok();
             }
             assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        }
+
+        // CRD ch.51, status note of 2026-12-22 after R117: a recorded refund that can still be mined holds a new
+        // refund back.
+        mod recorded_refund_wait {
+            use super::*;
+            use std::sync::atomic::Ordering as AtomicOrdering;
+
+            fn mock_sends(refunds: &'static AtomicUsize, claims: &'static AtomicUsize) {
+                TestCoin::send_maker_refunds_payment
+                    .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(counting(refunds)));
+                TestCoin::send_maker_spends_taker_payment
+                    .mock_safe(move |_, _, _, _, _, _, _| MockResult::Return(counting(claims)));
+            }
+
+            fn refund_ready() -> (MakerSwap, std::path::PathBuf) {
+                let mut swap = maker_swap_before_its_refund();
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn refund_found() -> (MakerSwap, std::path::PathBuf) { maker_swap_found_refunded() }
+
+            fn claim_ready() -> (MakerSwap, std::path::PathBuf) {
+                let mut swap = maker_swap_before_its_claim();
+                let dbdir = with_a_record_of_its_own(&mut swap);
+                (swap, dbdir)
+            }
+
+            fn run(
+                swap: &MakerSwap,
+                held: Vec<RecordedTx>,
+                recorded: Vec<RecordedTx>,
+            ) -> (Result<RecoveredSwap, String>, Vec<RecoveryEntry>) {
+                ATTEMPT.with(|a| *a.borrow_mut() = Some((swap.ctx.clone(), swap.uuid)));
+                let stages = RecoveryStages::for_legacy(recorded);
+                stages.hold_back_for_recorded_refunds(held);
+                let answer = block_on(recorded_attempt(&swap.ctx, swap.uuid, stages, |stages| {
+                    swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages)
+                }));
+                (answer, entries(swap))
+            }
+
+            fn preview(
+                swap: &MakerSwap,
+                held: Vec<RecordedTx>,
+            ) -> (Option<(RecoveredSwapAction, String)>, Result<RecoveredSwap, String>) {
+                let stages = Arc::new(RecoveryStages::preview_only());
+                stages.hold_back_for_recorded_refunds(held);
+                let answer = block_on(swap.recover_funds_traced(RECOVER_FUNDS_TOTAL_BOUND, stages.clone()));
+                (stages.would_send(), answer)
+            }
+
+            fn entries(swap: &MakerSwap) -> Vec<RecoveryEntry> { block_on_entries(&swap.ctx, &swap.uuid) }
+
+            recorded_refund_wait_cases!();
         }
 
         thread_local! {

@@ -11,6 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **From this release on, the data a node stores is not guaranteed to stay readable by other implementations.** KDF
+  Reloaded no longer guarantees that its databases, its saved swap and order records and similar files stay readable
+  by other implementations of the Komodo DeFi Framework, such as Komodo's or GLEEC's. Moving a node to KDF Reloaded
+  stays as seamless as possible. Moving a node from KDF Reloaded to another implementation is not guaranteed to work.
+  Changes to the RPC API stay backward compatible where possible; some of them, for example new states of a swap,
+  need code changes in a wallet application.
+  - *What to do:* nothing for a node that stays on KDF Reloaded. Before you move a node to another implementation,
+    finish its swaps and cancel its orders, because its saved records may not be read there. For a wallet
+    application, read the list of RPC changes of this release.
+  - Detail: [`RELOADED_VS_GLEEC.md`](RELOADED_VS_GLEEC.md), chapter "Compatibility policy and breaking changes of
+    the RPC API".
 - **A UTXO coin whose chain time cannot be read is refused at activation.** When a UTXO, BCH or QTUM coin is
   activated over Electrum, the node now reads the chain's median time past, as a claim or refund of the coin needs
   it. When no server gives that time and a server served headers that give none, activation fails with
@@ -117,8 +128,49 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   public names, or you do not want the resolver of your network or VPN to learn which seeds, coin servers and
   services the node uses. A node that sets the key is not affected. Detail: the entry under Changed, Start-up and
   configuration.
+- **A BTC order that is small for the current network fee leaves the order book until fees fall.** On a UTXO coin
+  whose fee is read from the network (`txfee` 0: BTC, NMC, PPC and 13 more entries of the coins file), a maker order
+  now publishes at least 40 times the coin's current claim fee as its minimum, so that no swap starts whose claim
+  could cost more than 10 % of it later. At 25 sat/vB that is about 0.005 BTC.
+  - An order whose own minimum is lower keeps it stored; peers see the raised minimum, and `my_orders`,
+    `order_status`, `setprice` and `update_maker_order` show it as `published_min_base_vol`.
+  - An order whose available volume is below the limit is hidden, not canceled: peers drop it, it matches no request,
+    and `paused_reason` says why. It comes back with the same uuid when the fee has fallen. It can be canceled at any
+    time.
+  - The limit rises with the fee at once and falls only after the fee has fallen to about half. After a restart such
+    an order waits for the first fee reading, for 30 minutes at most, and a fee that cannot be read never cancels it.
+  - The multiple is the setting `min_volume_claim_fee_multiple` in `MM2.json` (40 when absent) and in a coin entry,
+    which wins and also brings the limit to a coin with a fixed fee. A value from 1 to 9 gives a warning.
+  - *What to do:* nothing for most nodes. To keep the minimum of every order as given, set
+    `"min_volume_claim_fee_multiple": 0`; `"pre_trade_spend_check": false` turns it off too. New orders below the
+    limit are refused; see the next item.
+  - Detail: PR #689; CRD ch.60 R60.6.9.
+- **A new order on BTC and the other coins with a network fee is refused when it is small for that fee.** On the same
+  coins, `buy`, `sell`, `setprice` and `trade_preimage` refuse a volume below 40 times the coin's current claim fee
+  (the rel leg divided by the price). The error is the existing volume-too-low error, with the coin and the limit as
+  the threshold; its text says that below that the network fee to claim the payment would take too large a part of it.
+  - `update_maker_order` is never refused for it; an order that an update leaves below the limit is hidden, as above.
+  - A `min_volume` below the limit is accepted: it stays stored, and the order publishes the limit.
+  - The check of claim fee plus dust now compares the whole volume of a taker order and the published minimum of a
+    maker order on these coins, so a `buy` or `sell` without its own minimum is no longer refused for a small default
+    minimum at a high fee.
+  - The market-making bot logs a pair refused for the limit once, not every round, and once more when its order is
+    created again.
+  - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
+    `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
 
 ### Changed
+
+#### Orders
+
+- **A failed balance or fee read no longer cancels a saved maker order after a restart.** When the node announces
+  an own maker order that is missing from the order book, as every saved order is on the first pass after start, a
+  balance or fee read that fails for another cause than a balance too small now keeps the order instead of canceling
+  it. The order stays out of the order book and answers no request; `my_orders` and `order_status` show it with
+  `paused: true` and the reason "not announced yet: its volume could not be read; it is tried again". The next pass
+  reads again and announces it with the same uuid, lowers it, or cancels it for a balance too small. It can be
+  canceled at any time. Set `"keep_order_on_failed_read": false` in `MM2.json` for the earlier cancellation. Detail:
+  PR #695; CRD ch.60 R60.4.6.
 
 #### Swaps
 
@@ -389,10 +441,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   has no TRON swap, and earlier KDF Reloaded releases keep every TRON coin wallet-only. A TRON claim that the chain
   no longer has is signed again once the nodes agree the payment is unspent and 150 seconds have passed: a TRON
   transaction expires after 60 seconds, and the nodes' solidified state, which the swap reads, trails the newest
-  block by about a minute. A recovery that finds a TRON transaction an earlier recovery call recorded sends a new one
-  once the recorded one has expired by the same bound. Before that it answers to call it again later. Nothing is
-  broadcast again. The error of an EVM operation refused for a TRON coin now reads "The EVM operation (<name>) is not
-  available for TRON coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes of 2026-12-20.
+  block by about a minute. A repeated `recover_funds_of_swap` signs a new TRON refund only once a refund that an
+  earlier call or the swap's own run recorded can no longer be mined, about two and a half minutes after it was
+  signed; before that it answers until when to wait. A repeated claim does not wait: of two claims the contract
+  accepts one, and the other can cost its fee. The error of an EVM operation refused for a TRON coin now reads "The
+  EVM operation (<name>) is not available for TRON coins". Detail: PR #679; CRD ch.21 R21.B1 to R21.B3, status notes
+  of 2026-12-20 and 2026-12-22; ch.51, status note of 2026-12-22 after R117.
 
 #### Start-up and configuration
 
@@ -1256,18 +1310,23 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — scheduled for 0.6.0, in progress: the
+  setting, the published minimum and the hiding of orders that stay open built in PR #689; three later decisions of
+  2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
+  the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
+- [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
+  KDF Reloaded, one page per method; the open questions come first.
 
 ### Known limitations
 
 - **A refund sent on one host's answer can stay unconfirmed in the records.** The background check confirms TRON and
   QRC20 refunds but never sends them again, and it logs nothing about one that is not mined while the payment is
-  unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap`
-  again. That call signs a new refund at once when the nodes still show the payment as not refunded, so wait at least
-  three minutes after the last call ended: of two refunds the contract accepts one, and the other can cost its fee
-  and stays unconfirmed. On an EVM chain a refund that the contract refused was mined and failed, and is not sent
-  again. A manual refund paid to the node's persistent key cannot be checked; the node writes one warning after four
-  failed checks in a row. After the confirmation, `my_swap_recovery_status` still shows the swap as `recoverable`.
-  Detail: PR #678.
+  unspent. A TRON transaction expires after 60 seconds; to send a new TRON refund, call `recover_funds_of_swap` again.
+  While a recorded refund can still be mined, that call signs nothing and answers until when to wait. On an EVM chain a
+  refund that the contract refused was mined and failed, and is not sent again. A manual refund paid to the node's
+  persistent key cannot be checked; the node writes one warning after four failed checks in a row. After the
+  confirmation, `my_swap_recovery_status` still shows the swap as `recoverable`. Detail: PR #678.
 - **A taker swap whose claim can never be sent stays unfinished.** The node keeps trying until the claim is in or the
   maker's refund is confirmed. When neither can happen, for example because the maker coin's network is gone, the
   swap stays in the list of active swaps and its coins count as used by a swap. No method ends such a swap yet.
