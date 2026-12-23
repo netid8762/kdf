@@ -158,6 +158,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
     created again.
   - *What to do:* a client that offers small BTC orders should read the threshold of the refusal, or call
     `trade_preimage` first. The settings of the previous item turn it off. Detail: PR #696; CRD ch.60 R60.6.10.
+- **A TRON node entry that sets `Host`, `Content-Length`, `Transfer-Encoding` or `Connection` in its `headers` is
+  refused.** These names describe the HTTP request itself, and a wrong one breaks every request to the node. The
+  activation now fails with the existing error for an invalid header name, which names the node's position. The
+  same names are refused in EVM node headers and in `node_headers`.
+  - *What to do:* remove these names from the `headers` of your TRON node entries. Detail: PR #705; CRD ch.35
+    R35.1.18 item 1.
+
+### Added
+
+#### EVM nodes
+
+- **An EVM node can be sent an API key in a request header.** Some node providers take the key only in a header.
+  An entry of an EVM `nodes` list may now carry a `headers` object, for example
+  `{"url": "https://rpc.example.org/ethereum", "headers": {"X-API-Key": "..."}}`, whose headers go to that node only.
+  Until now `headers` was read for TRON nodes only. The new top-level `MM2.json` key `node_headers` maps a host name
+  to headers that go to every node of exactly that host over HTTPS, on EVM and TRON coins. A node's own header wins
+  over `node_headers` for the same name, and for TRON `tron_api_key` comes last. An invalid header refuses the
+  activation without repeating it. The values are secrets: no log line, error text, RPC answer or debug output shows
+  them, they go to no other node, and a request that carries one does not follow a redirect. In the browser build a
+  custom header needs the provider to allow it (a CORS preflight). A key in the URL works as before. Detail: PR #705;
+  CRD ch.35 R35.1.18; ch.21, status note of 2026-12-23 after R-N9.
 
 ### Changed
 
@@ -174,6 +195,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **A finished legacy swap keeps its fiat prices, and its swap report carries the whole record.** When a legacy swap
+  finishes with success, the node now writes `maker_coin_usd_price` and `taker_coin_usd_price` into the saved record,
+  as decimal strings from its price sources or `null` when no price is known, so `my_swap_status` and
+  `my_recent_swaps` show them. The report of a finished swap that the node sends to the network now carries the
+  whole saved record after the usual blanking of keys and the secret: both price members in every report (`null`
+  for a failed swap) and, in a taker's record, the watcher payload, written as `[null, null]` when the record has
+  none. The node stores the same copy in its statistics before it publishes, and publishes nothing when that store
+  fails. A node that receives such a report stores its own prices when it has a rate, and otherwise the prices the
+  report carried; a carried price fills the statistics' price columns only when it is plain digits with at most one
+  decimal point and digits on both sides of it, with no sign and no exponent. GLEEC and Komodo nodes read these
+  reports. Detail: PR #704; CRD ch.51 §51.7A R50C to R50E.
 - **A refund of the node's own payment goes out on one host's answer when fewer than two hosts answer.** This
   applies to legacy swaps on every coin under the agreed chain reads. `recover_funds_of_swap` builds and sends the
   refund on the one answer. An automatic refund does the same once its wait for agreeing hosts has run out; the
@@ -333,13 +365,16 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after the send, then every 10 minutes, and every 3 minutes in the second half of the time before the
   counterparty can refund. Each raise is at least 10 % and at least the current fee, and follows a look at the
   payment, so a claim already mined is adopted instead. On the platform coin the fee of a claim never exceeds 10 %
-  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant.
+  of the claimed value; on an ERC20 token it never exceeds four times the fee of the claim's first variant. When a
+  raise would cost more, one replacement at exactly the cap is sent if that is still a step of 10 %, and the raises
+  go on on their schedule; the log line of such a replacement says it is at the cap.
   - A new optional coin setting `claim_fee_raise_cap` replaces a token's cap, in units of the platform coin; 0 means
     no raise, and a malformed value refuses the token's activation.
   - Each variant is listed by `my_swap_recovery_status`; the swap's events are unchanged. TRON and the other coin
     families keep their behavior.
 
-  Detail: PR #683; CRD ch.51, third status note of 2026-12-20 at the end of §51.6M.
+  Detail: PR #683 and PR #707 (the cap); CRD ch.51, third status note of 2026-12-20 and status note of 2026-12-23 at
+  the end of §51.6M.
 - **A legacy swap raises the fee of its pending claim on UTXO coins that are marked for it.** A new optional coin
   setting `claim_replaceable` (off by default; no coin is enabled) makes every claim of a legacy swap on a UTXO coin
   signal replaceability (BIP 125) with the lock time 0. While such a claim waits to be mined, the node replaces it
@@ -766,6 +801,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Fixed
 
+#### Swaps
+
+- **A legacy swap that a GLEEC or Komodo node saved now loads and keeps its whole record.** When their database
+  folder is moved to KDF Reloaded with legacy swaps still running, three parts of the saved record now load and stay
+  as they were written: a refund event with `"data": null` (a coin that refunds its payment by itself, such as a
+  Lightning coin), which before made the whole record fail to load and now means the refund is done; the payload of
+  `WatcherMessageSent` (the two transactions the taker gave to watchers), which before was dropped when the record
+  was saved again; and the two fiat price members `maker_coin_usd_price` and `taker_coin_usd_price`, which were
+  dropped too. `my_swap_status` and `my_recent_swaps` show them as stored. Detail: PR #704; CRD ch.51 §51.10A item 3.
+
+#### Orders
+
+- **A fully reserved maker order is no longer canceled while its match runs.** When a coin's pause ended, a maker
+  order whose whole volume one match reserved was announced with no volume left, the order book dropped it, and the
+  node could then cancel it for an insufficient balance before the taker connected. Now the end of a pause announces
+  no order whose available volume is below its own minimum, and the step that announces missing own orders leaves an
+  order alone while it has a match that is not connected yet. Once the match connects or times out, the order is
+  judged as before: announced again with the same uuid, or canceled when its swap has taken all of it. No message
+  format changes, and there is no switch for it. Detail: PR #702; CRD ch.60 R60.4.6, ch.51 §51.6G.
+
 #### UTXO coins and Electrum
 
 - **FLUX claims and refunds work again, over Electrum and with a FLUX node.** Since block 2020000 the Flux chain's block
@@ -894,6 +949,25 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   decides nothing. A finished swap with the empty refund shows it in `my_swap_status` and the other status
   answers. `recover_funds_of_swap` answers for it as for any refunded swap. This applies to ETH and ERC20 tokens.
   Detail: PR #670; CRD ch.51, status note of 2026-12-19 after R118.
+
+#### Swaps
+
+- **A running version-two swap now keeps the fee to send its own payment, also when the fee is paid in the
+  trading coin.** From its start until its own payment is sent, a version-two swap holds back its volume and the
+  fee to send its payment, so that other swaps and orders cannot spend them. When the fee was paid in the trading
+  coin itself, as for UTXO coins and a native EVM coin, only the volume was held back: the fee entry was taken for
+  a second copy of the volume entry and dropped. Two such swaps, or a swap and a new order, could then together
+  need more of the coin than the wallet had, and the later payment could fail for lack of funds. The fee is now
+  held back as its own entry in the same coin and released with the volume when the payment is sent. A fee paid in
+  another coin, such as the gas of an ERC20 token, was held back already and is not changed. Legacy swaps are not
+  affected. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, test row T32.
+- **A running version-two taker swap now also holds back its dex fee, and checks for it at its start.** The taker
+  held back its volume and the premium, but not the dex fee it pays from the same coin, and the balance check at
+  the start of the swap left the dex fee out too. A swap could then start without the funds for its dex fee, and
+  two swaps or a swap and a new order could together need more of the coin than the wallet had. The dex fee is
+  now part of the amount held back and of the amount the balance check requires. A pair without a dex fee is not
+  changed. Detail: PR #701; CRD ch.52, status note of 2026-12-22 after R58, items 5 and 6,
+  test row T33.
 
 ### Fixed
 
@@ -1307,6 +1381,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   fee of a pending claim is raised on EVM coins, in PR #683.
 - [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 4 built: the
   fee of a pending claim is raised on UTXO coins with the setting `claim_replaceable`, in PR #688.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — part 3: at the cap
+  one EVM replacement at exactly the cap, and the raises go on, in PR #707.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — new, planning: the smallest swap on a UTXO
   coin whose fee is read from the network is 40 times its current claim fee, by a new setting, and orders that stay
   open follow it.
@@ -1315,6 +1391,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   2026-12-21 on low own minimums, taker orders and the check of today; the count of network-fee entries corrected.
 - [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — part 1, the refusal of new orders below
   the limit, built in PR #696; a note that the default minimum of R60.6.8 is not raised in storage.
+- [`swap-minimum-for-claim-fee`](docs/plans/swap-minimum-for-claim-fee.md) — done: both parts are built, in
+  PRs #689 and #696.
 - [`api-reference-html`](docs/plans/api-reference-html.md) — new, planning: HTML pages with the API reference of
   KDF Reloaded, one page per method; the open questions come first.
 

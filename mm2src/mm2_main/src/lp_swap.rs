@@ -75,7 +75,6 @@ use kdf_crypto::sha256;
 use mm2_core::mm_ctx::{from_ctx, MmArc};
 use mm2_err_handle::prelude::*;
 use mm2_p2p::{decode_signed, encode_and_sign, pub_sub_topic, TopicPrefix};
-use parking_lot::Mutex as PaMutex;
 use primitives::hash::{H160, H264};
 use rpc::v1::types::{Bytes as BytesJson, H256 as H256Json};
 use secp256k1::ecdsa::Signature;
@@ -153,6 +152,9 @@ pub mod nft_maker_swap_v2;
 #[path = "lp_swap/trade_preimage.rs"] mod trade_preimage;
 #[path = "lp_swap/unfinished_swaps_view.rs"]
 pub(crate) mod unfinished_swaps_view;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
+mod v2_send_fee_reservation_tests;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "lp_swap/swap_wasm_db.rs"]
@@ -205,9 +207,6 @@ pub const LEGACY_SWAP_TYPE: u8 = 0;
 pub const MAKER_SWAP_V2_TYPE: u8 = 1;
 /// Swap type discriminant for taker V2 swaps in the DB.
 pub const TAKER_SWAP_V2_TYPE: u8 = 2;
-
-/// Simple map for watcher deduplication. Key: taker_fee_hash, Value: expiry timestamp (seconds).
-pub type WatcherEntryMap = HashMap<Vec<u8>, u64>;
 
 cfg_wasm32! {
     use mm2_db::indexed_db::{ConstructibleDb, DbLocked};
@@ -327,14 +326,18 @@ impl From<TakerSwapEvent> for SwapEvent {
     fn from(taker_event: TakerSwapEvent) -> Self { SwapEvent::Taker(taker_event) }
 }
 
-/// What a V2 ledger entry reserves. One swap can hold two entries for the same
-/// coin — an ERC20 trade against its own platform coin puts the volume entry and
-/// the spend headroom in the same bucket — so removal has to name the kind as
-/// well as the swap.
+/// What a V2 ledger entry reserves. One swap can hold up to three entries for the
+/// same coin — a UTXO coin pays its own send fee, so the volume and the send fee
+/// share its bucket, and an ERC20 trade against its own platform coin adds the
+/// spend headroom there too — so removal has to name the kind as well as the swap
+/// (CRD ch.52, the status note of 2026-12-22 after R58).
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LockedAmountV2Kind {
-    /// The role's own outgoing volume and the fee to send it (CRD ch.52 R58).
+    /// The role's own outgoing volume (CRD ch.52 R58, entry 1).
     Volume,
+    /// The fee to send the role's own payment, in the coin that pays it (ch.52
+    /// R58, entry 2).
+    SendFee,
     /// Balance kept free to pay for spending the incoming payment (ch.52 R64).
     SpendHeadroom,
 }
@@ -415,9 +418,9 @@ struct SwapsContext {
     /// The coins through which each swap reserved places in the chains of unconfirmed transactions
     /// (`chain_places`), so that the swap's end releases them all.
     chain_place_holders: Mutex<HashMap<Uuid, Vec<MmCoinEnum>>>,
-    /// Deduplication map for taker swap watchers. Key = taker_fee_hash, value = expiry timestamp.
-    /// Prevents multiple watchers from running for the same swap simultaneously.
-    pub taker_swap_watchers: PaMutex<WatcherEntryMap>,
+    /// The node's watcher jobs: their entries, which keep a second job of the same swap from starting while one runs,
+    /// and the limits of the fee checks and the jobs (CRD ch.09 §9.10B B6).
+    pub(crate) watcher_jobs: Arc<swap_watcher::WatcherJobs>,
     /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
     /// last looked (`one_host_followup`).
     one_host_refunds: Mutex<HashSet<Uuid>>,
@@ -455,7 +458,7 @@ impl SwapsContext {
                 active_swaps_v2: Mutex::new(Vec::new()),
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
-                taker_swap_watchers: PaMutex::new(HashMap::new()),
+                watcher_jobs: Arc::default(),
                 one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
@@ -553,10 +556,12 @@ fn fee_reservable_amount(fee: &TradeFee) -> MmNumber {
 }
 
 /// Record one component of a running V2 swap's ledger entry — a headroom
-/// reservation (ch.52 R64) or a volume/send-fee reservation (R58) — under the
-/// named coin's bucket. Idempotent per (swap, kind, coin): re-applying the same
-/// event does not double-reserve, which matters because a resumed process
-/// re-derives its reservations by reading its own persisted log back (R63).
+/// reservation (ch.52 R64), a volume reservation or a send-fee reservation
+/// (R58) — under the named coin's bucket. Idempotent per (swap, kind, coin):
+/// re-applying the same event does not double-reserve, which matters because a
+/// resumed process re-derives its reservations by reading its own persisted log
+/// back (R63). Entries of different kinds never stand in for each other, also
+/// when they share a bucket.
 ///
 /// The whole reservation goes in `LockedAmount::amount` rather than in a
 /// synthesised nested `trade_fee`: the caller has already applied
@@ -588,11 +593,9 @@ fn reserve_v2_amount(ctx: &MmArc, uuid: Uuid, kind: LockedAmountV2Kind, coin: &s
     });
 }
 
-/// Release every entry of `kind` that `uuid` holds in `coin`'s bucket. A no-op
-/// if none exist, so callers may name a bucket unconditionally — including one
-/// a swap never actually reserved in, such as a trading coin whose platform
-/// ticker is itself, where the volume and send-fee entries share a bucket and
-/// a caller releasing both by coin need not know they coincided.
+/// Release every entry of `kind` that `uuid` holds in `coin`'s bucket, and no
+/// entry of another kind. A no-op if none exist, so callers may name a bucket
+/// unconditionally, including one the swap never reserved in.
 fn release_v2_amount(ctx: &MmArc, uuid: &Uuid, kind: LockedAmountV2Kind, coin: &str) {
     let swap_ctx = match SwapsContext::from_ctx(ctx) {
         Ok(c) => c,
@@ -2088,7 +2091,7 @@ mod v2_spend_headroom_tests {
         // A token traded against its own platform coin's gas: the volume lives
         // under the token, the send fee under the platform coin.
         reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::Volume, "MYTOKEN", MmNumber::from("1"));
-        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::Volume, "ETH", MmNumber::from("0.01"));
+        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::SendFee, "ETH", MmNumber::from("0.01"));
 
         assert_eq!(get_locked_amount(&ctx, "MYTOKEN"), MmNumber::from("1"));
         assert_eq!(
@@ -2099,13 +2102,13 @@ mod v2_spend_headroom_tests {
 
         // A resume re-derives its reservations by reading the persisted log
         // back (R63); re-applying the same event must not double-reserve.
-        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::Volume, "ETH", MmNumber::from("0.01"));
+        reserve_v2_amount(&ctx, uuid, LockedAmountV2Kind::SendFee, "ETH", MmNumber::from("0.01"));
         assert_eq!(get_locked_amount(&ctx, "ETH"), MmNumber::from("0.01"));
 
         // The payment is broadcast: both halves were committed together and
         // release together, whether or not they shared a bucket.
         release_v2_amount(&ctx, &uuid, LockedAmountV2Kind::Volume, "MYTOKEN");
-        release_v2_amount(&ctx, &uuid, LockedAmountV2Kind::Volume, "ETH");
+        release_v2_amount(&ctx, &uuid, LockedAmountV2Kind::SendFee, "ETH");
         assert_eq!(get_locked_amount(&ctx, "MYTOKEN"), MmNumber::from(0));
         assert_eq!(get_locked_amount(&ctx, "ETH"), MmNumber::from(0));
     }

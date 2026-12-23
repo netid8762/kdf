@@ -3398,6 +3398,20 @@ it, also during a long pause; a watcher still waiting after 6 hours keeps a
 second one from starting; the end of an old watcher does not remove a newer
 one's entry.
 
+> **Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22).** When a coin is ready again (item 2 of the status
+> note of 2026-11-26), a maker order of it is not announced again while its
+> available amount is below its own minimum volume, for example while one
+> match reserves all of it. An order in the order book keeps the copy it last
+> announced; one that is not there is announced by the step for missing own
+> orders (chapter 60 R60.4.6, second divergence note of 2026-12-22) once its
+> match has connected or timed out, or canceled there when what is left is
+> below its minimum. Before this, such an order was announced
+> with no volume left, and the order book dropped it. No sentence above is
+> changed. Tests: chapter 60 T60.7 (i), and the end of a pause that publishes
+> nothing for a fully reserved order and announces an order left with exactly
+> its minimum.
+
 ## 51.6H Bound Recovery Record and Recovery Status
 
 > **Scope and provenance (2026-12-06).** Reloaded-original, clean side;
@@ -6497,6 +6511,39 @@ without the read of R141, R145 excepted.
 > of 2026-12-20. No message between the two nodes changes and no event type
 > is added. The reference was not checked for this note. Test row T87.
 
+> **Status note (2026-12-23, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-23).** *The cap of an EVM raise does not end the
+> raising.* Item 4 of the third status note of 2026-12-20 above holds with
+> the following change to its last sentence; the cap itself is unchanged.
+>
+> 1. *At the cap.* When the fee of item 3 there would make a replacement
+>    cost more than the cap, one replacement with the fee at exactly the
+>    cap is signed at the same nonce: the gas price, or the fee cap of a
+>    type-2 transaction, is the cap divided by the gas limit, rounded down,
+>    and a type-2 tip is not above that fee cap. It is sent only when each
+>    of its fee fields is still at least 10 % above the same field of the
+>    pending variant, or of the refused fee after a refusal for the fee;
+>    it need not reach the current fee. Otherwise nothing is sent. No
+>    replacement costs more than the cap.
+> 2. *Raising goes on.* Reaching the cap no longer ends the raises of the
+>    run: each later raise reads and computes everything anew, and after a
+>    raise that sends nothing at the cap the next one starts again from
+>    the pending variant, without the earlier refused fee. The looks go on
+>    as before, and the warning of the cap is written once per run. A
+>    replacement at the cap that the nodes refused for its fee is sent
+>    again on every second raise: the raise after the refusal finds no fee
+>    a step above the refused one and sends nothing. Once a replacement at
+>    the cap is held, later raises send nothing new.
+> 3. *The log.* The info line of a replacement at the cap ends with "at
+>    the cap of the coin".
+>
+> A new claim at another nonce (item 3 there) is sent through the ordinary
+> send, as before, and this cap does not apply to it, as on UTXO-based
+> coins. TRON coins, and a token whose `claim_fee_raise_cap` is 0, still
+> raise nothing. No message between the two nodes changes and no event type
+> is added. The reference was not checked for this note. Test row T86,
+> addition of 2026-12-23.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -6857,6 +6904,190 @@ passed the KDF Dirty Gate on 2026-11-07.
 > helper message in native or Electrum mode, so the topic helps only between
 > Reloaded nodes. Chapter 09 R23 records a relay's handling of the watcher
 > topic, which does propagate.
+
+## 51.7A Reference Members, Decoding and Size of the Terminal Status Report (passed the KDF Dirty Gate 2026-12-22)
+
+> **Status note (2026-12-22, KDF Spec Reader; maintainer decisions of
+> 2026-12-22; passed the KDF Dirty Gate on 2026-12-22, measure 0.03;
+> attestation in §51.16).** The maintainer decided that the terminal status report of
+> R48 and R50A that a Reloaded node publishes carries the further record
+> members the reference carries, in the reference's form. This section
+> records, for the rows `v2.6.0-beta` and `v3.0.0-beta` of
+> [chapter 02](02-baseline-state.md) §2.15A (identical at both for this
+> subject), which members the reference report carries, how a reference
+> receiver decodes it, and what bounds its size. No sentence of R48 to
+> R50B is removed. Two points refine earlier sentences and say so where
+> they stand: R50C item 3 (store before publish, R50A item 2) and R50D
+> item 4 (the prices a receiver stores, R50A item 2 and
+> [chapter 62](62-price-service.md) R62.7.2 to R62.7.3).
+
+**R50C.** *Which record members the reference report carries.*
+
+1. *Everything the record holds, after the start-event redaction.* The
+   `data` member of R48 is the whole saved record of chapter 44 §44.8A
+   with only the start-event fields of R50A item 3 altered. Every other
+   member of the record and every event with its payload is carried as
+   saved. In particular:
+   1. *The fiat price members.* `maker_coin_usd_price` and
+      `taker_coin_usd_price` are present as keys in every reference
+      report, of both roles, each a decimal string or `null`. They hold
+      what the node set on the record when it saved the last event of a
+      successful swap ([chapter 62](62-price-service.md) R62.7.1). They
+      are `null` when the swap failed, and when that completion fetch
+      yielded no rate. The redaction does not touch them, and the
+      publishing node does not fetch again.
+   2. *The taker's watcher payload.* A taker record that holds
+      `WatcherMessageSent` carries that event's payload unchanged: a JSON
+      array of exactly two elements, first the maker-payment-spend
+      preimage and second the taker-payment-refund preimage of
+      [chapter 09](09-watcher-reward-infrastructure.md) R6 and §9.5. Each
+      element is the transaction's raw bytes written as a JSON array of
+      integers from 0 to 255 (not a hex string), or `null`. At both rows a
+      taker records the event only after it has published its watcher
+      message, and then with both elements present. These are the same
+      transactions the taker has already published on the watcher topic
+      of chapter 09; the report makes public no transaction that the
+      watcher topic did not. A maker record has no such event.
+   3. *The rest.* Also carried as saved: `my_order_uuid`, the amounts and
+      coins, `gui`, `mm_version`, `success_events` and `error_events`,
+      every transaction object of the event array with its full `tx_hex`
+      and `tx_hash`, the taker's spend-observed payload with the secret it
+      read from the chain, and the deadlines of the refund-wait events. A
+      build with the optional new database layout also carries
+      `maker_address` (§51.10A item 2).
+2. *When.* As R50A item 1: on every termination of a legacy maker or
+   taker run loop, whatever the outcome, success, any failure, refund,
+   refusal and abort alike. The report is published once, not repeated.
+   The manual recovery call (§51.6H) publishes no further report.
+3. *Store before publish (refines R50A item 2).* At both rows, when a
+   native node cannot write its own statistics record (the per-role
+   statistics file of chapter 44 R44.9A.10), it does not publish the
+   report. A failure inside the table fill of R50A item 5 does not stop
+   the publish. The termination sequence of R4 is unaffected in either
+   case, as R50A item 2 says.
+
+**R50D.** *How a reference receiver decodes the report.* A native
+receiver (R49, R50A item 4) decodes `data` into its own record shape for
+the role that `type` names. The decode is tolerant in one direction and
+strict in the other.
+
+1. *Tolerated.*
+   1. An unknown member anywhere is ignored: in the outer object beside
+      `method` and `data`, in the record, in an event envelope, in the
+      `event` object beside `type` and `data`, and in any payload object.
+   2. A missing member whose value may be `null` reads as `null`. These
+      are: both price members, `my_order_uuid`, the amounts and coins of
+      the record, `gui` and `mm_version`; in the start events the two
+      notarization flags, the trade-fee objects, the contract addresses,
+      the HTLC public keys, the ephemeral key and the maker's secret
+      hash. A trade-fee object without `paid_from_trading_vol` reads it
+      as false.
+   3. An event type that has no payload is accepted without `data` and
+      with `"data": null`.
+   4. The record's own swap identifier is not compared with the
+      identifier in the topic name; the topic name only has to hold a
+      valid identifier.
+2. *Refused, the whole report.* Each of the following makes the decode
+   fail for the whole report:
+   1. a `type` other than `Maker` or `Taker`, a record without
+      `uuid`, `events`, `success_events` or `error_events`, or an event
+      envelope without `timestamp` or `event`;
+   2. an event whose `type` is not in the receiver's vocabulary for that
+      role (chapter 44 R44.8A.3 and R44.8A.4);
+   3. a payload whose shape differs from that of its type: a payload
+      object that lacks a member that may not be `null` (in a start event
+      the coins, the keys, the amounts, the confirmation counts, the lock
+      values, the identifier, the start time and the start blocks, plus
+      the maker's secret and the taker's maker-payment wait); a
+      transaction object without `tx_hex` or `tx_hash`; a failure payload
+      without `error`; any value other than `null` given as `data` to a
+      type that has no payload; `null` in place of a member that may not
+      be `null`;
+   4. for `WatcherMessageSent`: no `data`, an array of other than exactly
+      two elements, or an element that is neither `null` nor an array of
+      byte values (a hex string is refused);
+   5. on a build with the optional new database layout, a record without
+      `maker_address`.
+3. *What follows a refused report.* The receiver logs the failure and
+   stores nothing; there is no partial store. A relay has already
+   forwarded the message once when it received it
+   ([chapter 28](28-libp2p-modernization.md) R11a), but it does not make
+   the second forward that R11a ties to the consumer's propagate call; a
+   non-relay forwards nothing in any case. A report that one peer cannot
+   decode is therefore lost to that peer's statistics only; relays'
+   forwards on receipt still carry it on.
+4. *What the receiver keeps (refines R50A item 2 and chapter 62 R62.7.2
+   to R62.7.3).* The receiver stores its own re-encoding of the decoded
+   record, not the bytes it received: the per-role statistics file of
+   chapter 44 R44.9A.10, which a later report of the same role and
+   identifier overwrites, and the table fill of R50A item 5. Members it
+   does not know are therefore not kept. It sets the two prices from its
+   own fetch only when that fetch yields a rate. When the fetch yields
+   none, the record keeps the prices the report carried (the publisher's
+   completion prices for a successful swap, none for a failed one), and
+   these are written to the file and to the price columns of chapter 44
+   §44.6.4. The last clause of R50A item 2 ("a receiver replaces whatever
+   it finds with its own fetch") and R62.7.2 to R62.7.3 hold only for a
+   receive-time fetch that yields a rate. Reloaded MUST follow the
+   reference here (maintainer decision of 2026-12-22, recorded in
+   chapter 62 §62.10): when its own receive-time fetch yields no rate, a
+   Reloaded receiver keeps the prices the report carried and writes them
+   to the statistics file and to the two price columns.
+5. *What adding members does to reference peers.* Adding a member to an
+   existing object of the report, or giving a value to a member that may
+   be `null` and was absent, breaks no reference receiver at either row.
+   A new event type, a payload on a type that has none, a changed payload
+   shape, or a member that may not be `null` left out or set to `null`
+   makes every reference receiver refuse the whole report. The two
+   members of R50C items 1.1 and 1.2 are ones the reference itself
+   publishes in that form, so a reference receiver decodes them. A report
+   that carries `WatcherMessageSent` without its payload (the form that
+   §51.10A item 3.2 describes for a rewritten record) is refused whole.
+
+**R50E.** *Wire encoding and size of the report.*
+
+1. *Encoding.* The gossip message's data is the compact JSON text, in
+   UTF-8, of the two-member object of R48. It is not compressed and not
+   signed at the application level (R48). One message per termination,
+   on the swap's topic.
+2. *Size limit.* The only bound is the gossip layer's maximum transmit
+   size of chapter 28 R13 (slightly under one mebibyte, 1024 × 1024 − 100
+   bytes, counted over the whole encoded frame). The application checks
+   no size of its own. A larger report is refused by the gossip layer at
+   publish and is lost, which counts as a failed publish under R50A item
+   2; a receiver's gossip layer refuses such a frame.
+3. *What the bytes cost.* A transaction object of an event writes its
+   bytes as a hex string, two characters per byte. The two watcher
+   preimages are written as arrays of decimal byte values, two to four
+   characters per byte (about 3.6 on average for evenly spread byte
+   values). For a UTXO taker each preimage is a single-input,
+   single-output transaction of a few hundred bytes (chapter 09 R6), so
+   the payload adds a few kilobytes; for an EVM taker each element is the
+   re-encoded payment transaction (chapter 09 R6), of the same order. A
+   report reaches the limit only when the transactions it carries total
+   several hundred kilobytes, so the limit is no practical constraint on
+   carrying the two members.
+
+> **Reloaded state (informative, this repository at origin `dev` as of
+> 2026-12-22).** (i) A Reloaded report carries neither price member: the
+> record has no such members, and the completion prices go straight to
+> the statistics table ([chapter 42](42-price-service-and-makerbot.md)
+> §42.6 status update, chapter 44 R44.8.6, §51.10A item 3.3). A reference
+> receiver reads the absent members as `null` (R50D item 1.2), so today's
+> report is accepted, but a receiver whose own fetch fails stores no
+> price for it. (ii) A Reloaded report carries no `WatcherMessageSent`
+> payload. As far as this pass read, the Reloaded taker publishes its
+> watcher message but does not record the event; a reference record that
+> holds the event and is resumed here is rewritten without the payload
+> (§51.10A item 3.2), and its report would then be refused whole by
+> reference receivers (R50D item 2.4). (iii) Reloaded's event
+> vocabularies of both roles equal the reference's by name, so no
+> Reloaded event type is unknown to a reference receiver; the members
+> Reloaded adds (`failed_tx` and the start events' emptied HTLC private
+> keys) are ignored by it (R50D item 1.1). (iv) The status note of
+> 2026-12-14 after R50A empties `tx_hex` of `failed_tx` in the report;
+> the reference form of R50C item 1.2 carries both preimages in full, so
+> emptying them would not be the reference form. Test row T90.
 
 ## 51.8 Bound Reserved-Funds Semantics
 
@@ -7617,6 +7848,46 @@ and the 33-byte key width of R62 MUST NOT be relaxed, on either netid.
 > the same activated account and address for both coins. Migration state
 > and lock are as in item 1.
 
+> *Status note (2026-12-22, Reloaded-original, clean side; maintainer's
+> decisions of 2026-12-22 and 2026-12-23). What this project builds of
+> item 3, and of §51.7A.* No sentence above or in §51.7A is changed.
+>
+> 1. *A refund with a null payload.* `MakerPaymentRefunded` and
+>    `TakerPaymentRefunded` read `"data": null` and write it back. Inside
+>    the swap it means what the empty transaction identifier of R14
+>    means: the payment is refunded, recovery sends nothing, and the
+>    recovery status lists the refund as it lists that identifier. The
+>    swap's own writers keep writing a transaction or the empty
+>    identifier.
+> 2. *The watcher payload.* `WatcherMessageSent` keeps its payload in the
+>    form of §51.7A R50C item 1.2, `[null, null]` included. A record
+>    without the payload, as earlier builds of this project wrote it,
+>    keeps it absent; a payload of any other shape reads as absent. This
+>    project does not fill the payload yet; the taker side of the watcher
+>    work (chapter 09 §9.10B) will. Until then T90 item 1 is tested over a
+>    stored record that holds the event.
+> 3. *The price members.* Both are kept as read: absent, `null`, or the
+>    stored value unchanged. When a swap ends with success, both are set
+>    from the completion prices the node fetches once for its statistics,
+>    a decimal string each or `null` without a rate (R50C item 1.1).
+> 4. *The report.* The published copy, and the copy the node stores in
+>    its own statistics first, is taken after item 3 has set the prices.
+>    It carries both price keys, `null` where the record has none, and a
+>    `WatcherMessageSent` without payload as `"data": [null, null]`, so
+>    that no reference receiver refuses it (R50D items 2.4 and 5). The
+>    node's own statistics copy is the published copy (R50A item 2) and
+>    carries the same form; the node's own record and the RPC answers keep
+>    the event as stored.
+> 5. *The receiver.* As R50D item 4. A received price fills its price
+>    column only when it is a string of plain digits with at most one
+>    decimal point, digits on both sides of it, and no sign or exponent.
+>    Any other value is kept in the statistics file as received and fills
+>    no price column.
+> 6. *Null `swap_version`.* No reader of a legacy row reads the column;
+>    a row with null is listed and loaded as any legacy row.
+>
+> Test rows T89 and T90.
+
 ## 51.11 Invariants
 
 | Invariant                                                              | Bound by      |
@@ -7641,6 +7912,7 @@ and the 33-byte key width of R62 MUST NOT be relaxed, on either netid.
 | The maker's secret is redacted from the terminal broadcast             | R50           |
 | The terminal report is made on every legacy terminal, privacy coins included, V2 never | R50A item 1 |
 | A report identifies by persistent key at most its own author; a privacy-coin party identifies no one | R50A items 3, 5 |
+| A reference receiver ignores unknown report members but refuses the whole report on an unknown event type or a missing required member | R50D |
 | Reservation exists exactly while the registry entry exists             | R51           |
 | A terminated swap reserves nothing, even if it never broadcast anything | R52, R57     |
 | Public-key fields are exactly 33 bytes on every chain                  | R62, R63      |
@@ -8998,6 +9270,17 @@ node and clock, for both roles where the stage has the step:
    adopted; the taker's failure limit counts failures only;
 8. a TRON coin and the coins that do not raise behave as before.
 
+*Addition of 2026-12-23 to item 5 (the status note of that date at the end
+of §51.6M).* Above the cap one replacement whose fee is at exactly the cap,
+rounded down, on a legacy and on a type-2 claim, with the tip not above
+the fee cap, sent only when each field is a step above the base; a token
+with its setting and a token on the default cap alike; nothing sent when
+the cap is not a step above; no replacement above the cap, also after a
+refusal for the fee; raising goes on after the cap, a refused replacement
+at the cap going out again on every second raise; one warning per run; a
+token whose setting is 0 never raising; the info line of a replacement at
+the cap saying so.
+
 **T87.** *The fee of a pending claim is raised on UTXO-based coins that are
 marked for it (the status note of 2026-12-21 at the end of §51.6M).* With a
 scripted coin, backend and clock, for both roles where the stage has the
@@ -9071,6 +9354,31 @@ its two-element payload, and both fiat price members, load without
 error. Appending one event and saving keeps the `null` payloads, the
 `WatcherMessageSent` payload and both price members as they were read.
 A legacy `my_swaps` row with a null `swap_version` reads as version `1`.
+
+**T90.** *(passed the KDF Dirty Gate with §51.7A on 2026-12-22.)* *The report carries the price members and the watcher payload in
+the reference form (R50C, R50D, R50E).* Over a stub coin pair and a stub
+price source, capture the report each side publishes:
+
+1. a successful taker swap that published its watcher message: the
+   report's record has `maker_coin_usd_price` and `taker_coin_usd_price`
+   as decimal strings equal to the completion prices, and a
+   `WatcherMessageSent` whose `data` is an array of exactly two arrays of
+   integers 0 to 255, equal to the two preimages published on the watcher
+   topic; the start-event redaction is as T27;
+2. a successful maker swap: both price keys with the completion prices,
+   and no `WatcherMessageSent`;
+3. a failed swap of either role, and a successful one whose completion
+   fetch yields no rate: both price keys present with `null`;
+4. every captured report decodes under the strict rules of R50D item 2:
+   each event type is in the role's vocabulary, every member that may not
+   be `null` is present, and no type without a payload has a non-null
+   `data`;
+5. a received reference-form report with both prices and the watcher
+   payload, plus an unknown member at each level, is stored; with a
+   receive-time fetch that yields a rate the stored prices are the
+   fetched ones, and with one that yields none they are the prices the
+   report carried, in the statistics file and in the two price columns
+   (R50D item 4); a report that carried none is stored without prices.
 
 ## 51.13 Deferred Work
 
@@ -10134,6 +10442,23 @@ reference rows alike.
   test row T88. Reloaded-original; they record the maintainer's decision of
   2026-12-21 and rest on this repository's code. They take no reference
   input and no forbidden-class input and change no sentence of the chapter.
+- *Clean-side addition of 2026-12-22 (announcement at the end of a pause):*
+  the status note of that date at the end of §51.6G. Reloaded-original; it
+  records the maintainer's decisions of 2026-12-22 and rests on this
+  repository's code. It takes no reference input and no forbidden-class input
+  and changes no sentence of the chapter. Implemented in PR #702.
+- *Clean-side addition of 2026-12-22 (legacy swap records):* the status
+  note of that date after §51.10A (what this project builds of its item 3
+  and of §51.7A). Reloaded-original; it records the maintainer's decisions
+  of 2026-12-22 and 2026-12-23 and rests on §51.10A, §51.7A and this
+  repository's code. It takes no forbidden-class input and changes no
+  sentence of the chapter.
+- *Clean-side addition of 2026-12-23 (the cap of an EVM raise):* the
+  status note of that date at the end of §51.6M and the addition of that
+  date to test row T86. Reloaded-original; they record the maintainer's
+  decision of 2026-12-23 and rest on this repository's code. They take no
+  reference input and no forbidden-class input and change no sentence of
+  the chapter. Implemented in PR #707.
 - *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
   2026-12-22, measure 0.03; no leak findings):* §51.10A and the test row T89, on
   the maintainer's decision of 2026-12-22 that this project must load and
@@ -10164,3 +10489,44 @@ reference rows alike.
   - *Measure:* 0.03, against the standard that any verbatim body,
     transcribed control flow, private name that is not stored, or
     discretionary message text fails.
+- *KDF Spec Reader addition of 2026-12-22 (passed the KDF Dirty Gate on
+  2026-12-22, measure 0.03; no leak findings):*
+  §51.7A (R50C to R50E with its status note and the Reloaded-state note),
+  the invariant row for R50D and the test row T90, on the maintainer
+  decision of 2026-12-22 that the Reloaded terminal status report carries
+  the further members the reference carries, in the reference's form.
+  Forbidden-class input taken, under the chapter-01 two-team procedure,
+  for the terminal status report only: which saved-record members it
+  carries, the trigger and store-before-publish order, the receiver's
+  decode tolerance and storage, the propagation of an undecodable report,
+  and the gossip size limit, at the rows `v2.6.0-beta` and `v3.0.0-beta`
+  (identical for this subject). Also used: the public JSON-serialisation
+  library's documented decoding behavior for tagged enumerations, tuple
+  payloads, optional members and unknown members, confirmed by a scratch
+  decode run outside this repository; chapter 28 R11a and R13; chapter 09
+  R6; and this repository's own code for the Reloaded-state note. No
+  source text, private helper structure, log or error string, or internal
+  decomposition was copied; the names given are persisted member and
+  event names. No sentence of the chapter is removed; R50C item 3 and
+  R50D item 4 refine sentences of R50A item 2 and say so. The last two
+  sentences of R50D item 4 and item 5 of T90 record the maintainer
+  decision of 2026-12-22 that Reloaded follows the reference on the
+  prices a receiver keeps; they take no further reference input.
+  Scope attestation of the clearance (one gate pass covering this
+  chapter's §51.7A, T90 and invariant row, the chapter 52 pointer of
+  2026-12-22, the chapter 62 correction note after R62.7.4 and the
+  chapter 44 pointer after R44.9A.10):
+  - *Extent:* the legacy terminal swap-status report: the members it
+    carries, including the two USD price members and the taker's watcher
+    payload; when it is published; the store-before-publish order; how a
+    receiver decodes, stores and propagates it; receive-time pricing; the
+    absence of a version-two counterpart; and the gossip size bound.
+    Compared at the rows `v2.6.0-beta` and `v3.0.0-beta` of chapter 02
+    §2.15A: six subject source files examined at the first row, and a
+    row-to-row difference showing no change at the second.
+  - *Method:* reading, plus mechanical identifier extraction from the
+    candidate diff and targeted searches of the candidate for
+    private-name and string-literal patterns, each matching token checked
+    by the forced-versus-free test; the clean-room gate tool was not run
+    because the candidate has no code blocks.
+  - *Measure:* 0.03, PASS, no leak findings.
