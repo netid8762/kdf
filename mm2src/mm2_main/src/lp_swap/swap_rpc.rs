@@ -7,6 +7,7 @@ use crate::mm2::database::stats_swaps::FiatPriceSnapshot;
 use crate::mm2::lp_ordermatch::price_service::{fetch_combined, pair_usd_prices, PriceServiceContext, PriceSource,
                                                PriceTable};
 use crate::mm2::rpc::legacy_adapter::legacy_result;
+use common::request_caller::{with_caller, RequestCaller};
 use std::fmt;
 
 /// The tickers of the maker coin and the taker coin of `swap`.
@@ -806,20 +807,20 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
         // kick-start the swap in a separate thread.
         #[cfg(not(target_arch = "wasm32"))]
         std::thread::spawn(move || {
-            common::block_on(kickstart_thread_handler(
-                ctx.clone(),
-                swap,
-                maker_coin_ticker,
-                taker_coin_ticker,
+            common::block_on(with_caller(
+                RequestCaller::Swap,
+                kickstart_thread_handler(ctx.clone(), swap, maker_coin_ticker, taker_coin_ticker),
             ))
         });
 
         #[cfg(target_arch = "wasm32")]
-        common::executor::spawn(async move {
+        common::executor::spawn(with_caller(RequestCaller::Swap, async move {
             kickstart_thread_handler(ctx, swap, maker_coin_ticker, taker_coin_ticker).await
-        });
+        }));
     }
     super::taker_swap::spawn_reopen_checks(ctx.clone(), reopen);
+    // The finished swaps of version two join it (CRD ch.52, the status note of 2026-12-22 after R34, item 7).
+    one_host.extend(super::one_host_v2::v2_followup_candidates(&ctx, now_ms() / 1000, window_secs).await);
     super::one_host_followup::spawn_one_host_followup(ctx.clone(), one_host);
 
     // === V2 maker swaps ===
@@ -849,11 +850,9 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             let ctx2 = ctx.clone();
             let maker_storage2 = maker_storage.clone();
             std::thread::spawn(move || {
-                common::block_on(swap_v2_common::swap_kickstart_handler_for_maker(
-                    ctx2,
-                    repr,
-                    maker_storage2,
-                    uuid,
+                common::block_on(with_caller(
+                    RequestCaller::Swap,
+                    swap_v2_common::swap_kickstart_handler_for_maker(ctx2, repr, maker_storage2, uuid),
                 ))
             });
         }
@@ -886,11 +885,9 @@ pub async fn swap_kick_starts(ctx: MmArc) -> Result<HashSet<String>, String> {
             let ctx2 = ctx.clone();
             let taker_storage2 = taker_storage.clone();
             std::thread::spawn(move || {
-                common::block_on(swap_v2_common::swap_kickstart_handler_for_taker(
-                    ctx2,
-                    repr,
-                    taker_storage2,
-                    uuid,
+                common::block_on(with_caller(
+                    RequestCaller::Swap,
+                    swap_v2_common::swap_kickstart_handler_for_taker(ctx2, repr, taker_storage2, uuid),
                 ))
             });
         }
@@ -915,17 +912,20 @@ pub(crate) fn hand_over_maker_swap_to_kick_start(
     );
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        common::block_on(run_maker_swap(
-            RunMakerSwapInput::KickStart {
-                maker_coin,
-                taker_coin,
-                swap_uuid: uuid,
-            },
-            ctx,
+        common::block_on(with_caller(
+            RequestCaller::Swap,
+            run_maker_swap(
+                RunMakerSwapInput::KickStart {
+                    maker_coin,
+                    taker_coin,
+                    swap_uuid: uuid,
+                },
+                ctx,
+            ),
         ))
     });
     #[cfg(target_arch = "wasm32")]
-    common::executor::spawn(async move {
+    common::executor::spawn(with_caller(RequestCaller::Swap, async move {
         run_maker_swap(
             RunMakerSwapInput::KickStart {
                 maker_coin,
@@ -935,7 +935,7 @@ pub(crate) fn hand_over_maker_swap_to_kick_start(
             ctx,
         )
         .await
-    });
+    }));
 }
 
 /// The taker counterpart of [`hand_over_maker_swap_to_kick_start`].
@@ -957,17 +957,20 @@ pub(crate) fn hand_over_taker_swap_to_kick_start(
 pub(crate) fn spawn_taker_kick_start(ctx: MmArc, uuid: Uuid, maker_coin: MmCoinEnum, taker_coin: MmCoinEnum) {
     #[cfg(not(target_arch = "wasm32"))]
     std::thread::spawn(move || {
-        common::block_on(run_taker_swap(
-            RunTakerSwapInput::KickStart {
-                maker_coin,
-                taker_coin,
-                swap_uuid: uuid,
-            },
-            ctx,
+        common::block_on(with_caller(
+            RequestCaller::Swap,
+            run_taker_swap(
+                RunTakerSwapInput::KickStart {
+                    maker_coin,
+                    taker_coin,
+                    swap_uuid: uuid,
+                },
+                ctx,
+            ),
         ))
     });
     #[cfg(target_arch = "wasm32")]
-    common::executor::spawn(async move {
+    common::executor::spawn(with_caller(RequestCaller::Swap, async move {
         run_taker_swap(
             RunTakerSwapInput::KickStart {
                 maker_coin,
@@ -977,7 +980,7 @@ pub(crate) fn spawn_taker_kick_start(ctx: MmArc, uuid: Uuid, maker_coin: MmCoinE
             ctx,
         )
         .await
-    });
+    }));
 }
 
 async fn kickstart_thread_handler(ctx: MmArc, swap: SavedSwap, maker_coin_ticker: String, taker_coin_ticker: String) {
@@ -1093,7 +1096,9 @@ pub async fn recover_funds_of_swap(ctx: MmArc, req: Json) -> Result<Response<Vec
     if let Ok(Some(swap_type)) = super::swap_v2_rpcs::get_swap_type(&ctx, &uuid).await {
         if swap_type == super::MAKER_SWAP_V2_TYPE || swap_type == super::TAKER_SWAP_V2_TYPE {
             let _in_flight = RecoveryInFlight::enter(uuid)?;
-            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::default(), |trace| {
+            // Its reads run in a relaxing scope, without a watcher (CRD ch.52, the status note of 2026-12-22 after
+            // R34, item 1).
+            let recover_data = recorded_attempt(&ctx, uuid, RecoveryStages::for_v2(), |trace| {
                 let ctx = ctx.clone();
                 async move {
                     if options.use_recorded_tx {

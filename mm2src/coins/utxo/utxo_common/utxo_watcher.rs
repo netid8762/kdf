@@ -13,6 +13,12 @@ use crate::{FeeApproxStage, FoundSwapTxSpend, TransactionEnum, WatcherAnswer, Wa
             WatcherTxIndex, WatcherTxIndexGap, WatcherValidatePaymentInput, WatcherValidateTakerFeeInput};
 use chain::TxHashAlgo;
 
+/// Whether a coin of the UTXO-standard, BCH or QTUM family opts in to watching (CRD ch.09 §9.10B B1): it holds its
+/// private key, as a single key or a software HD key. A coin signed by a hardware wallet does not opt in. The same
+/// answer gates the watcher role too: a watcher node neither subscribes to the coin's watcher topic nor accepts a job
+/// on it when the coin does not opt in, so it does not watch a hardware-signed coin either.
+pub fn watcher_opts_in(coin: &UtxoCoinFields) -> bool { coin.priv_key_policy.key_pair().is_some() }
+
 /// The answer to a transaction that the node does not know (yet).
 const NOT_FOUND: &str = "the transaction is not found yet";
 /// The fixed reason of a fetch of a transaction that failed.
@@ -504,6 +510,39 @@ pub fn watcher_insert_secret_into_claim(claim_template: &[u8], secret: &[u8; 32]
 /// As [`watcher_insert_secret_into_claim`] for the template.
 pub fn watcher_claim_redeem_script(claim_template: &[u8]) -> Result<Vec<u8>, String> {
     claim_template_parts(claim_template).map(|(_, _, redeem_script)| redeem_script)
+}
+
+/// The lock time of the maker payment's HTLC, read from its redeem script (CRD ch.09 §9.10B, status note of
+/// 2026-12-27 "each watcher job keeps two deadlines taken from the maker payment's lock time"): the 4-byte
+/// little-endian push that follows the script's first `OP_IF` and comes before `OP_CHECKLOCKTIMEVERIFY`, as
+/// [`payment_script`] builds it. The watcher takes its deadlines from it.
+///
+/// # Errors
+///
+/// A script that cannot be read, or that does not begin with `OP_IF`, a 4-byte push and `OP_CHECKLOCKTIMEVERIFY`. No
+/// text carries the script's bytes.
+pub fn watcher_redeem_script_lock_time(redeem_script: &[u8]) -> Result<u32, String> {
+    let script: Script = redeem_script.to_vec().into();
+    let mut instructions = script.iter();
+    let mut next = || {
+        instructions
+            .next()
+            .transpose()
+            .map_err(|_| "the redeem script cannot be read".to_owned())
+    };
+    let not_htlc = || "the redeem script does not begin with an HTLC lock-time branch".to_owned();
+    match next()? {
+        Some(instruction) if instruction.opcode == Opcode::OP_IF => (),
+        _ => return Err(not_htlc()),
+    }
+    let lock_time = match next()?.and_then(|instruction| instruction.data) {
+        Some(data) => <[u8; 4]>::try_from(data).map_err(|_| not_htlc())?,
+        None => return Err(not_htlc()),
+    };
+    match next()? {
+        Some(instruction) if instruction.opcode == Opcode::OP_CHECKLOCKTIMEVERIFY => Ok(u32::from_le_bytes(lock_time)),
+        _ => Err(not_htlc()),
+    }
 }
 
 /// A search answer without a spend.

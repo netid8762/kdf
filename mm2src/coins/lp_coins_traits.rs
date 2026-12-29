@@ -198,6 +198,53 @@ pub trait SwapOps {
         swap_contract_address: &Option<BytesJson>,
     ) -> TransactionFut;
 
+    /// [`SwapOps::send_maker_payment`] for a swap machine that holds the block lock figure of the payment (CRD ch.18
+    /// R18.11.83). A coin whose payment lock is a block count takes the figure from `lock`; every other coin ignores
+    /// it, which is the default.
+    #[allow(clippy::too_many_arguments)]
+    fn send_maker_payment_with_block_lock(
+        &self,
+        _lock: PaymentBlockLock,
+        time_lock: u32,
+        maker_pub: &[u8],
+        taker_pub: &[u8],
+        secret_hash: &[u8],
+        amount: BigDecimal,
+        swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        self.send_maker_payment(
+            time_lock,
+            maker_pub,
+            taker_pub,
+            secret_hash,
+            amount,
+            swap_contract_address,
+        )
+    }
+
+    /// [`SwapOps::send_taker_payment`] with the block lock figure of the payment; see
+    /// [`SwapOps::send_maker_payment_with_block_lock`].
+    #[allow(clippy::too_many_arguments)]
+    fn send_taker_payment_with_block_lock(
+        &self,
+        _lock: PaymentBlockLock,
+        time_lock: u32,
+        taker_pub: &[u8],
+        maker_pub: &[u8],
+        secret_hash: &[u8],
+        amount: BigDecimal,
+        swap_contract_address: &Option<BytesJson>,
+    ) -> TransactionFut {
+        self.send_taker_payment(
+            time_lock,
+            taker_pub,
+            maker_pub,
+            secret_hash,
+            amount,
+            swap_contract_address,
+        )
+    }
+
     fn send_maker_spends_taker_payment(
         &self,
         taker_payment_tx: &[u8],
@@ -319,6 +366,27 @@ pub trait SwapOps {
     fn validate_maker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send>;
 
     fn validate_taker_payment(&self, input: ValidatePaymentInput) -> Box<dyn Future<Item = (), Error = String> + Send>;
+
+    /// [`SwapOps::validate_maker_payment`] with the block lock the machine asks of the payment (CRD ch.18 R18.11.84).
+    /// A coin whose payment lock is a block count checks it against `lock`; every other coin ignores it, which is the
+    /// default.
+    fn validate_maker_payment_with_block_lock(
+        &self,
+        input: ValidatePaymentInput,
+        _lock: PaymentBlockLock,
+    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        self.validate_maker_payment(input)
+    }
+
+    /// [`SwapOps::validate_taker_payment`] with the block lock the machine asks of the payment; see
+    /// [`SwapOps::validate_maker_payment_with_block_lock`].
+    fn validate_taker_payment_with_block_lock(
+        &self,
+        input: ValidatePaymentInput,
+        _lock: PaymentBlockLock,
+    ) -> Box<dyn Future<Item = (), Error = String> + Send> {
+        self.validate_taker_payment(input)
+    }
 
     fn check_if_my_payment_sent(
         &self,
@@ -959,6 +1027,17 @@ pub trait MarketCoinOps {
 
     /// Base coin balance for tokens, e.g. ETH balance in ERC20 case
     fn base_coin_balance(&self) -> BalanceFut<BigDecimal>;
+
+    /// [`Self::my_balance`] read in `mode` (CRD ch.35, status note of 2026-12-27 after T35.69, item 1). A coin without
+    /// a read cache ignores the mode and reads as [`Self::my_balance`] does.
+    fn my_balance_by_mode(&self, _mode: ReadMode) -> BalanceFut<CoinBalance> { self.my_balance() }
+
+    /// [`Self::my_spendable_balance`] read in `mode`; see [`Self::my_balance_by_mode`].
+    fn my_spendable_balance_by_mode(&self, _mode: ReadMode) -> BalanceFut<BigDecimal> { self.my_spendable_balance() }
+
+    /// [`Self::base_coin_balance`] read in `mode`; see [`Self::my_balance_by_mode`].
+    fn base_coin_balance_by_mode(&self, _mode: ReadMode) -> BalanceFut<BigDecimal> { self.base_coin_balance() }
+
     fn platform_ticker(&self) -> &str;
 
     /// Receives raw transaction bytes in hexadecimal format as input and returns tx hash in hexadecimal format
@@ -1352,6 +1431,17 @@ pub trait MmCoin: SwapOps + WatcherOps + MarketCoinOps + fmt::Debug + Send + Syn
         value: TradePreimageValue,
         stage: FeeApproxStage,
     ) -> TradePreimageResult<TradeFee>;
+
+    /// [`Self::get_sender_trade_fee`] with the balance and allowance reads it makes taken in `mode` (CRD ch.35, status
+    /// note of 2026-12-27 after T35.69, item 4). A coin without a read cache ignores the mode.
+    async fn get_sender_trade_fee_by_mode(
+        &self,
+        value: TradePreimageValue,
+        stage: FeeApproxStage,
+        _mode: ReadMode,
+    ) -> TradePreimageResult<TradeFee> {
+        self.get_sender_trade_fee(value, stage).await
+    }
 
     /// Get fee to be paid by receiver per whole swap and check if the wallet has sufficient balance to pay the fee.
     fn get_receiver_trade_fee(&self, stage: FeeApproxStage) -> TradePreimageFut<TradeFee>;

@@ -11,6 +11,8 @@ use super::kept_send_follow::{followed_send, kept_refund_is_held, tx_of_the_fail
 use super::legacy_claim_wait::{broadcast_recorded_claim, classify_claim_look, identifier, own_payment_allows_claim,
                                recheck_confirmed_claim, secret_of_claim_again, send_legacy_claim, ClaimLook,
                                ClaimRecheck, OwnClaim, RecheckTexts, RecordedClaimSent, CLAIM_WAIT_PACING};
+use super::lock_choice::{lock_choice_name, maker_payment_block_lock_to_validate, taker_payment_block_lock,
+                         MAKER_PAYMENT_LOCKTIME_MULTIPLIER};
 use super::maker_swap::OWN_REFUND_READ_SECS;
 use super::one_host_followup::{one_host_refund_text, OneHostTry};
 use super::payment_retry::{without_signed_bytes, CopyBeforeBroadcast, PaymentRole, SavedPayment,
@@ -46,13 +48,14 @@ use coins::request_fee_scope::with_request_fee_scope;
 use coins::saved_payment::SwapPaymentArgs;
 use coins::swap_evidence::is_undetermined;
 use coins::{is_tron_ticker_without_swaps, lp_coinfind, CanRefundHtlc, ClaimGasStep, DexFee, FeeApproxStage,
-            FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, PaymentInstructions, TradeFee, TradePreimageValue,
-            TransactionFut, ValidatePaymentInput};
+            FoundSwapTxSpend, LegacyClaimant, MmCoinEnum, PaymentBlockLock, PaymentInstructions, ReadMode, TradeFee,
+            TradePreimageValue, TransactionFut, ValidatePaymentInput};
 use common::custom_futures::FutureTimerExt;
 use common::executor::Timer;
 use common::log::log_crate::Level;
 use common::log::{debug, error, id_for_log, info, warn};
 use common::mm_number::{BigDecimal, MmNumber};
+use common::request_caller::{with_caller, RequestCaller};
 use common::{bits256, now_ms, HttpStatusCode};
 use crypto::privkey::SerializableSecp256k1Keypair;
 use derive_more::Display;
@@ -828,6 +831,11 @@ pub struct TakerSwapData {
     pub taker_coin_htlc_pubkey: Option<H264Json>,
     /// Temporary privkey used to sign P2P messages when applicable
     pub p2p_privkey: Option<SerializableSecp256k1Keypair>,
+    /// Whether the block lock of the maker payment is the multiplied one (CRD ch.18 R18.11.82). Written as `true`
+    /// when the swap's lock choice is multiplied and omitted otherwise; an absent member reads as the base choice,
+    /// which also reads every record saved before it existed or by another node.
+    #[serde(default, skip_serializing_if = "coins::swap_evidence::is_false")]
+    pub maker_lock_multiplied: bool,
 }
 
 impl TakerSwapData {
@@ -950,6 +958,9 @@ pub struct TakerSwap {
     mutable: RwLock<TakerSwapMut>,
     conf_settings: SwapConfirmationsSettings,
     payment_locktime: u64,
+    /// The lock choice a swap that starts now saves in its `Started` data (CRD ch.18 R18.11.81, R18.11.82). It is
+    /// read at the start only; a swap that is restored reads the choice from its saved data and never derives it.
+    lock_multiplied: bool,
     p2p_privkey: Option<KeyPair>,
     /// Whether this process started the swap (`RunTakerSwapInput::StartNew`) rather than restoring it from
     /// its saved log. Set only by `run_taker_swap`; a swap restored by any other path stays `false` and
@@ -2112,6 +2123,7 @@ impl TakerSwap {
             errors: PaMutex::new(Vec::new()),
             conf_settings,
             payment_locktime,
+            lock_multiplied: false,
             p2p_privkey,
             started_in_this_process: AtomicBool::new(false),
             resumed_at_payment_step: AtomicBool::new(false),
@@ -2141,6 +2153,20 @@ impl TakerSwap {
             }),
             ctx,
         }
+    }
+
+    /// The block lock the taker asks of the maker payment, from the start data the swap holds, whether the swap
+    /// started in this run or was restored: the choice is read from the data and never derived again (CRD ch.18
+    /// R18.11.82, R18.11.84).
+    fn maker_payment_block_lock_asked(&self) -> PaymentBlockLock {
+        let r = self.r();
+        maker_payment_block_lock_to_validate(r.data.maker_lock_multiplied, r.data.lock_duration)
+    }
+
+    /// Sets the lock choice that the swap saves when it starts (CRD ch.18 R18.11.81): `true` is multiplied.
+    pub(crate) fn with_lock_multiplied(mut self, multiplied: bool) -> Self {
+        self.lock_multiplied = multiplied;
+        self
     }
 
     /// Returns the network configuration for this swap's netid.
@@ -2277,6 +2303,7 @@ impl TakerSwap {
             taker_payment_trade_fee: taker_payment_trade_fee.clone(),
             maker_payment_spend_trade_fee: maker_payment_spend_trade_fee.clone(),
         };
+        // CRD ch.35, status note of 2026-12-27 after T35.69, item 1: a swap start reads fresh.
         let check_balance_f = check_balance_for_taker_swap(
             &self.ctx,
             &self.taker_coin,
@@ -2285,6 +2312,7 @@ impl TakerSwap {
             Some(&self.uuid),
             Some(params),
             stage,
+            ReadMode::Fresh,
         );
         if let Err(e) = check_balance_f.await {
             return Ok((Some(TakerSwapCommand::Finish), vec![TakerSwapEvent::StartFailed(
@@ -2347,7 +2375,16 @@ impl TakerSwap {
             taker_coin_htlc_privkey,
             taker_coin_htlc_pubkey: Some(taker_coin_htlc_pubkey.into()),
             p2p_privkey: self.p2p_privkey.map(SerializableSecp256k1Keypair::from),
+            maker_lock_multiplied: self.lock_multiplied,
         };
+
+        // CRD ch.18 R18.11.85: one debug line at swap start.
+        debug!(
+            "Swap {} lock choice: maker coin {}, {}",
+            id_for_log(&self.uuid),
+            self.maker_coin.ticker(),
+            lock_choice_name(self.lock_multiplied)
+        );
 
         Ok((Some(TakerSwapCommand::Negotiate), vec![TakerSwapEvent::Started(data)]))
     }
@@ -2378,7 +2415,8 @@ impl TakerSwap {
             )]));
         }
 
-        let expected_lock_time = maker_data.started_at() + self.r().data.lock_duration * 2;
+        let expected_lock_time =
+            maker_data.started_at() + self.r().data.lock_duration * MAKER_PAYMENT_LOCKTIME_MULTIPLIER;
         if maker_data.payment_locktime() != expected_lock_time {
             return Ok((Some(TakerSwapCommand::Finish), vec![TakerSwapEvent::NegotiateFailed(
                 ERRL!(
@@ -2810,6 +2848,8 @@ impl TakerSwap {
             try_spv_proof_until: self.r().data.maker_payment_wait,
             confirmations,
         };
+        // CRD ch.18 R18.11.84: exactly the base lock, or at least the multiplied one when the saved choice says so.
+        let maker_lock = self.maker_payment_block_lock_asked();
         // CRD ch.51 §51.6G R100 item 3: a payment check that rests on an undetermined read is repeated until the
         // step's own deadline.
         let maker_payment_wait = self.r().data.maker_payment_wait;
@@ -2819,7 +2859,11 @@ impl TakerSwap {
             Read::MakerPaymentCheck,
             recheck_secs,
             maker_payment_wait,
-            || self.maker_coin.validate_maker_payment(validate_input.clone()).compat(),
+            || {
+                self.maker_coin
+                    .validate_maker_payment_with_block_lock(validate_input.clone(), maker_lock)
+                    .compat()
+            },
         )
         .await;
 
@@ -3065,7 +3109,10 @@ impl TakerSwap {
                         ]));
                     }
 
-                    let payment_fut = self.taker_coin.send_taker_payment(
+                    // CRD ch.18 R18.11.83: the taker payment carries the base block lock under either choice.
+                    let block_lock = taker_payment_block_lock(self.r().data.lock_duration);
+                    let payment_fut = self.taker_coin.send_taker_payment_with_block_lock(
+                        block_lock,
                         self.r().data.taker_payment_lock as u32,
                         &*self.r().my_taker_coin_htlc_pub,
                         &*self.r().other_taker_coin_htlc_pub,
@@ -3852,7 +3899,44 @@ impl TakerSwap {
                     one_host.scope_for_read(),
                     self.taker_coin.can_refund_htlc(locktime).compat(),
                 );
-                match gate.await {
+                let gate = gate.await;
+                // CRD ch.51 §51.6G, status note of 2026-12-19, item 2: one host's "not yet" in the one more attempt is
+                // a wait with growing pauses, as a determined "not yet" is a wait: the gate is read again in the
+                // relaxing scope, and the step ends only 30 days after the lock time. A pause is slept in steps, so
+                // that a stop of the node cuts it short, and the chain is looked at after it as in that wait (R31a
+                // item 2).
+                let single = match &gate {
+                    Err(e) if is_undetermined(e) => {
+                        let now = (pacing.now_secs)();
+                        let ticker = self.taker_coin.ticker();
+                        one_host.waits_on_single_not_yet(&self.uuid, ticker, locktime, now, non_final_retry_secs)
+                    },
+                    _ => None,
+                };
+                if let Some(mut left) = single {
+                    let step = non_final_retry_secs;
+                    while left > 0. {
+                        let slice = if step > 0. { left.min(step) } else { left };
+                        sleep_observing_tip(&self.taker_coin, &self.uuid, slice, &mut stale_tip_watch).await;
+                        left -= slice;
+                        if self.ctx.is_stopping() {
+                            break;
+                        }
+                    }
+                    let since_look_secs = now_ms().saturating_sub(last_chain_look_ms) as f64 / 1000.;
+                    if since_look_secs < pacing.chain_look_interval_secs {
+                        continue;
+                    }
+                    last_chain_look_ms = now_ms();
+                    if let Some(outcome) = self
+                        .settled_refund_look(pacing, &mut wait_log, &mut first_could_act, &mut one_host)
+                        .await
+                    {
+                        return Ok(outcome);
+                    }
+                    continue;
+                }
+                match gate {
                     Ok(CanRefundHtlc::CanRefundNow) => {
                         first_could_act.get_or_insert((pacing.now_secs)());
                         break;
@@ -5279,6 +5363,11 @@ pub struct TakerSwapPreparedParams {
     maker_payment_spend_trade_fee: TradeFee,
 }
 
+/// Checks the balances of a taker swap of `volume` of `my_coin` for `other_coin`.
+///
+/// `mode` says how the balances and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
+/// A [`FeeApproxStage::StartSwap`] stage always reads fresh, whatever `mode` says.
+#[allow(clippy::too_many_arguments)]
 pub async fn check_balance_for_taker_swap(
     ctx: &MmArc,
     my_coin: &MmCoinEnum,
@@ -5287,7 +5376,14 @@ pub async fn check_balance_for_taker_swap(
     swap_uuid: Option<&Uuid>,
     prepared_params: Option<TakerSwapPreparedParams>,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<()> {
+    // Item 1: a swap start never reads from the cache, even when a caller passes the cached mode by mistake.
+    let mode = if matches!(stage, FeeApproxStage::StartSwap) {
+        ReadMode::Fresh
+    } else {
+        mode
+    };
     let params = match prepared_params {
         Some(params) => params,
         None => {
@@ -5299,7 +5395,7 @@ pub async fn check_balance_for_taker_swap(
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let preimage_value = TradePreimageValue::Exact(volume.to_decimal());
             let taker_payment_trade_fee = my_coin
-                .get_sender_trade_fee(preimage_value, stage.clone())
+                .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
                 .await
                 .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin.ticker()))?;
             let maker_payment_spend_trade_fee = other_coin
@@ -5328,10 +5424,12 @@ pub async fn check_balance_for_taker_swap(
         volume,
         params.taker_payment_trade_fee,
         Some(taker_fee),
+        mode,
     )
     .await?;
     if !params.maker_payment_spend_trade_fee.paid_from_trading_vol {
-        check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, params.maker_payment_spend_trade_fee).await?;
+        check_other_coin_balance_for_swap(ctx, other_coin, swap_uuid, params.maker_payment_spend_trade_fee, mode)
+            .await?;
     }
     Ok(())
 }
@@ -5419,9 +5517,10 @@ pub async fn taker_swap_trade_preimage(
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
 
+    // CRD ch.35, status note of 2026-12-27 after T35.69, item 4: `trade_preimage` reads through the cache.
     let preimage_value = TradePreimageValue::Exact(my_coin_volume.to_decimal());
     let my_coin_trade_fee = my_coin
-        .get_sender_trade_fee(preimage_value, stage.clone())
+        .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), ReadMode::Cached)
         .await
         .mm_err(|e| TradePreimageRpcError::from_trade_preimage_error(e, my_coin_ticker))?;
     let other_coin_trade_fee = other_coin
@@ -5444,6 +5543,7 @@ pub async fn taker_swap_trade_preimage(
         None,
         Some(prepared_params),
         stage,
+        ReadMode::Cached,
     )
     .await
     .mm_err(Into::into)?;
@@ -5536,7 +5636,11 @@ pub async fn max_taker_vol_v2(
     req: MaxTakerVolV2Request,
 ) -> MmResult<TradingVolumeResponse, TradingRpcError> {
     let scope_ctx = ctx.clone();
-    with_request_fee_scope(&scope_ctx, max_taker_vol_v2_impl(ctx, req)).await
+    with_caller(
+        RequestCaller::MaxVolume,
+        with_request_fee_scope(&scope_ctx, max_taker_vol_v2_impl(ctx, req)),
+    )
+    .await
 }
 
 async fn max_taker_vol_v2_impl(
@@ -5555,14 +5659,15 @@ async fn max_taker_vol_v2_impl(
         return MmError::err(TradingRpcError::CoinIsWalletOnly { coin: req.coin });
     }
     let other_coin = req.trade_with.as_ref().unwrap_or(&req.coin);
-    let max_vol = match calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage).await {
-        Ok(max_vol) => max_vol,
-        Err(e) if e.get_inner().not_sufficient_balance() => {
-            warn!("{}", e);
-            MmNumber::from(0)
-        },
-        Err(e) => return MmError::err(TradingRpcError::Internal(e.to_string())),
-    };
+    let max_vol =
+        match calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage, ReadMode::Cached).await {
+            Ok(max_vol) => max_vol,
+            Err(e) if e.get_inner().not_sufficient_balance() => {
+                warn!("{}", e);
+                MmNumber::from(0)
+            },
+            Err(e) => return MmError::err(TradingRpcError::Internal(e.to_string())),
+        };
 
     // The answer shows the volume at the coin's decimals; `amount_fraction` and `amount_rat` stay exact.
     Ok(TradingVolumeResponse {
@@ -5588,7 +5693,11 @@ pub async fn min_trading_vol_v2(
 
 pub async fn max_taker_vol(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
     let scope_ctx = ctx.clone();
-    with_request_fee_scope(&scope_ctx, max_taker_vol_impl(ctx, req)).await
+    with_caller(
+        RequestCaller::MaxVolume,
+        with_request_fee_scope(&scope_ctx, max_taker_vol_impl(ctx, req)),
+    )
+    .await
 }
 
 async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, String> {
@@ -5603,7 +5712,7 @@ async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
         return ERR!("Coin {} is wallet only", req.coin);
     }
     let other_coin = req.trade_with.as_ref().unwrap_or(&req.coin);
-    let fut = calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage);
+    let fut = calc_max_taker_vol(&ctx, &coin, other_coin, FeeApproxStage::TradePreimage, ReadMode::Cached);
     let max_vol = match fut.await {
         Ok(max_vol) => max_vol,
         Err(e) if e.get_inner().not_sufficient_balance() => {
@@ -5645,21 +5754,29 @@ async fn max_taker_vol_impl(ctx: MmArc, req: Json) -> Result<Response<Vec<u8>>, 
 /// - `max_fee_to_send_taker_fee = fee_to_send_taker_fee(max_dex_fee)`
 ///
 /// After that `min_max_vol = balance - locked_amount - max_trade_fee - max_fee_to_send_taker_fee - dex_fee(max_vol)` can be solved as in the first case.
+///
+/// `mode` says how the balance and the allowance are read (CRD ch.35, status note of 2026-12-27 after T35.69, item 4).
 pub async fn calc_max_taker_vol(
     ctx: &MmArc,
     coin: &MmCoinEnum,
     other_coin: &str,
     stage: FeeApproxStage,
+    mode: ReadMode,
 ) -> CheckBalanceResult<MmNumber> {
     let my_coin = coin.ticker();
-    let balance: MmNumber = coin.my_spendable_balance().compat().await.mm_err(Into::into)?.into();
+    let balance: MmNumber = coin
+        .my_spendable_balance_by_mode(mode)
+        .compat()
+        .await
+        .mm_err(Into::into)?
+        .into();
     let locked = get_locked_amount(ctx, my_coin);
     let min_tx_amount = MmNumber::from(coin.min_tx_amount());
 
     let max_possible = &balance - &locked;
     let preimage_value = TradePreimageValue::UpperBound(max_possible.to_decimal());
     let max_trade_fee = coin
-        .get_sender_trade_fee(preimage_value, stage.clone())
+        .get_sender_trade_fee_by_mode(preimage_value, stage.clone(), mode)
         .await
         .mm_err(|e| CheckBalanceError::from_trade_preimage_error(e, my_coin))?;
 
@@ -9714,6 +9831,49 @@ mod taker_swap_tests {
         )
     }
 
+    /// CRD ch.18 R18.11.82 (T18.11.25), taker role: the `Started` data names the choice only when it is multiplied,
+    /// and a record without the member reads as base.
+    #[test]
+    fn the_started_data_names_the_lock_choice_only_when_multiplied() {
+        let base = serde_json::to_value(TakerSwapData::default()).unwrap();
+        assert!(base.get("maker_lock_multiplied").is_none(), "{base}");
+        let multiplied = serde_json::to_value(TakerSwapData {
+            maker_lock_multiplied: true,
+            ..TakerSwapData::default()
+        })
+        .unwrap();
+        assert_eq!(multiplied["maker_lock_multiplied"], json!(true));
+
+        let without: TakerSwapData = serde_json::from_value(base).unwrap();
+        assert!(!without.maker_lock_multiplied);
+        let with: TakerSwapData = serde_json::from_value(multiplied).unwrap();
+        assert!(with.maker_lock_multiplied);
+    }
+
+    /// CRD ch.18 R18.11.82, R18.11.84 (T18.11.25), taker role: what the taker asks of the maker payment is read from
+    /// the saved start data and never derived again, whatever the choice the constructor was given.
+    #[test]
+    fn the_block_lock_asked_of_the_maker_payment_follows_the_saved_choice() {
+        let key_pair =
+            key_pair_from_seed("spice describe gravity federal blast come thank unfair canal monkey style afraid")
+                .unwrap();
+        let data = |multiplied: bool| TakerSwapData {
+            lock_duration: 7_800,
+            maker_lock_multiplied: multiplied,
+            ..TakerSwapData::default()
+        };
+        for (saved, constructor, seconds, at_least) in [
+            (true, false, 15_600, true),
+            (false, true, 7_800, false),
+            (false, false, 7_800, false),
+        ] {
+            let swap = taker_swap_for_negotiation(test_ctx_with_netid(key_pair)).with_lock_multiplied(constructor);
+            swap.apply_event(TakerSwapEvent::Started(data(saved)));
+            let lock = swap.maker_payment_block_lock_asked();
+            assert_eq!((lock.seconds, lock.at_least), (seconds, at_least));
+        }
+    }
+
     /// ch.51 R63: the key on the wire is the one the coin derived, per coin.
     /// Before this, both fields were the node's secp256k1 key regardless of
     /// what the coin signs with, so a swap against an ed25519 chain negotiated
@@ -11585,7 +11745,21 @@ mod taker_swap_tests {
         Vec<TakerSwapEvent>,
         Vec<RecoveryEntry>,
     ) {
-        let (mut taker_swap, _published) = taker_swap_ready_to_refund(100);
+        taker_refund_step_with_lock_age(100, mock, sends)
+    }
+
+    /// [`taker_refund_step`] with the taker payment's lock time `lock_age_secs` before the start of the test clock.
+    fn taker_refund_step_with_lock_age(
+        lock_age_secs: u64,
+        mock: impl FnOnce(),
+        sends: &'static std::sync::atomic::AtomicUsize,
+    ) -> (
+        TakerSwap,
+        Option<TakerSwapCommand>,
+        Vec<TakerSwapEvent>,
+        Vec<RecoveryEntry>,
+    ) {
+        let (mut taker_swap, _published) = taker_swap_ready_to_refund(lock_age_secs);
         let dbdir = recovery_stage_two::with_a_record_of_its_own(&mut taker_swap);
         start_test_clock();
         mock();
@@ -11656,6 +11830,106 @@ mod taker_swap_tests {
             "five reads up to the cap and the one more"
         );
         assert_sent_on_one_host(&taker_swap, &events, &entries, &SENDS);
+    }
+
+    /// CRD ch.51 §51.6G, status note of 2026-12-19, item 2 (T83): in the one more attempt, one host's answer that the
+    /// lock time has not passed is a wait: the gate is read again in the relaxing scope until it opens on one host's
+    /// answer, and the refund then goes out as in the one more attempt. The read with the index `read`, counted from
+    /// zero, says "not yet" up to the index 7: five reads up to the cap, the one more attempt (index 5), two more reads
+    /// of it that wait, and the read that opens the gate.
+    #[test]
+    fn t83_a_single_not_yet_of_the_taker_gate_in_the_one_more_attempt_is_a_wait() {
+        use futures::{FutureExt, TryFutureExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let mock = || {
+            // The wait reads the tip between its sleeps, as the wait for a determined "not yet" does.
+            TestCoin::current_block.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(700))));
+            TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                let answers = match GATES.fetch_add(1, Ordering::SeqCst) {
+                    0..=7 => [Some(false), None],
+                    _ => [Some(true), None],
+                };
+                let read = async move {
+                    timed_read_of_two_hosts(answers).await.map(|past| match past {
+                        true => CanRefundHtlc::CanRefundNow,
+                        false => CanRefundHtlc::HaveToWait(1),
+                    })
+                };
+                MockResult::Return(Box::new(read.boxed().compat()))
+            })
+        };
+        let (taker_swap, next, events, entries) = taker_refund_step(mock, &SENDS);
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            9,
+            "five reads up to the cap, the one more, two that wait and the one that opens"
+        );
+        assert_sent_on_one_host(&taker_swap, &events, &entries, &SENDS);
+        let waits = logged_lines_naming(&taker_swap.uuid)
+            .into_iter()
+            .filter(|line| line.contains("has not passed yet, by the answer of one host"))
+            .count();
+        assert_eq!(waits, 1, "the wait is logged once at info");
+    }
+
+    /// CRD ch.51 §51.6G, status note of 2026-12-19, item 2, as the maintainer decided its end (T83): the wait of the
+    /// one more attempt on one host's "not yet" ends 30 days after the lock time of the taker payment; the step then
+    /// ends as at the end of its one more attempt, with the same failure, nothing sent and one info line of the end.
+    /// The lock time is set so that the wait ends 7_500 s after the start of the test clock, after the second wait of
+    /// the one more attempt; the gate would open with the read of the index 12.
+    #[test]
+    fn t83_the_wait_on_a_single_not_yet_of_the_taker_gate_ends_30_days_after_the_lock_time() {
+        use futures::{FutureExt, TryFutureExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static GATES: AtomicUsize = AtomicUsize::new(0);
+        static SENDS: AtomicUsize = AtomicUsize::new(0);
+
+        let mock = || {
+            TestCoin::current_block.mock_safe(|_| MockResult::Return(Box::new(futures01::future::ok(700))));
+            TestCoin::can_refund_htlc.mock_safe(|_, _| {
+                let answers = match GATES.fetch_add(1, Ordering::SeqCst) {
+                    0..=11 => [Some(false), None],
+                    _ => [Some(true), None],
+                };
+                let read = async move {
+                    timed_read_of_two_hosts(answers).await.map(|past| match past {
+                        true => CanRefundHtlc::CanRefundNow,
+                        false => CanRefundHtlc::HaveToWait(1),
+                    })
+                };
+                MockResult::Return(Box::new(read.boxed().compat()))
+            })
+        };
+        let (taker_swap, next, events, entries) =
+            taker_refund_step_with_lock_age(REOPEN_LOOKBACK_SECS - 7_500, mock, &SENDS);
+
+        assert!(matches!(next, Some(TakerSwapCommand::Finish)));
+        let text = match events.as_slice() {
+            [TakerSwapEvent::TakerPaymentRefundFailed(err)] => format!("{err:?}"),
+            other => panic!("expected the refund failure, got {other:?}"),
+        };
+        assert!(text.contains("refundability check"), "{text}");
+        assert!(text.contains("swap_evidence_node"), "{text}");
+        assert_eq!(
+            GATES.load(Ordering::SeqCst),
+            8,
+            "five reads up to the cap, the one more, two that wait and the one at the end"
+        );
+        assert_eq!(SENDS.load(Ordering::SeqCst), 0);
+        assert!(entries.is_empty());
+        let lines = logged_lines_naming(&taker_swap.uuid);
+        let count = |words: &str| lines.iter().filter(|line| line.contains(words)).count();
+        assert_eq!(count("has not passed yet, by the answer of one host"), 1);
+        assert_eq!(
+            count("ended 30 days after that lock time; the step ends as at the end of its one more attempt"),
+            1,
+            "the end is logged once at info"
+        );
     }
 
     /// T83: the look at the own payment waited only because one of two hosts answered; at its cap the look is made

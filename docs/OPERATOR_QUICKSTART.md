@@ -1,6 +1,6 @@
 # Operator quickstart
 
-This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.5.3-beta.1` release:
+This guide takes a clean Linux host to a running KDF Reloaded node from the signed `v0.6.1-beta.1` release:
 download and check the binary, write a minimal configuration, start the node, activate one UTXO coin and one EVM
 coin, and place and cancel an order. It names the settings that are new in 0.5.0 and says where the node keeps its
 logs and data.
@@ -31,7 +31,7 @@ All commands run in one directory, for example `~/kdf`.
 
 ```sh
 mkdir -p ~/kdf && cd ~/kdf
-TAG=v0.5.3-beta.1
+TAG=v0.6.1-beta.1
 BASE=https://github.com/kdf-reloaded/kdf/releases/download/$TAG
 curl -fLO "$BASE/kdf-$TAG-x86_64-unknown-linux-gnu"
 curl -fLO "$BASE/SHA256SUMS"
@@ -229,8 +229,8 @@ PASS='<your rpc_password>'
 curl -s $RPC --data "{\"userpass\":\"$PASS\",\"method\":\"version\"}"
 ```
 
-The answer looks like `{"result":"R0.5.3-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
-`0.5.3-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
+The answer looks like `{"result":"R0.6.1-beta.1-<hash>","datetime":"<build time>"}`: `R` marks KDF Reloaded,
+`0.6.1-beta.1` is the version and `<hash>` the source revision it was built from. Mention the whole `result` when
 you report a problem.
 
 Check that the node reached the network:
@@ -414,6 +414,11 @@ enabled; the log names each such swap. When the maker payment is still unspent, 
 When the maker took its own payment back and your taker payment is still unspent, the swap refunds your payment by
 itself; swaps that older versions ended this way are refunded when the node starts and both coins are enabled.
 
+As a taker, the node hands the data of a legacy swap of UTXO coins, BCH or QTUM to swap watchers: other nodes that
+claim or refund for you if your node is offline (`use_watchers`, default `true`). Nobody confirms that a watcher took
+the swap, so keep your node running anyway. To run a watcher yourself, set `is_watcher` to `true`. Read more:
+[Swap watchers](NETWORK_CONFIG.md#swap-watchers).
+
 ## 8. Logs and data
 
 - **Log.** The node logs to its standard output. With `MM_LOG` set to a path that ends in `.log`, it writes the log
@@ -421,7 +426,8 @@ itself; swaps that older versions ended this way are refunded when the node star
 - **Data.** Everything else lives under `dbdir` (default `DB` in the start directory):
   - `<dbdir>/<identity>/`: one folder per wallet identity, named by a hexadecimal identifier. It holds `MM2.db`, the
     swap and order database, the swap files under `SWAPS/` (`SWAPS/MY` for your swaps, `SWAPS/STATS` for
-    statistics), the saved orders under `ORDERS/` and the transaction history under `TRANSACTIONS/`;
+    statistics), the saved orders under `ORDERS/`, the transaction history under `TRANSACTIONS/` and, on a watcher,
+    `RELOADED_WATCHER_JOBS.db` with its stored watcher jobs;
   - `<dbdir>/` itself holds wallet files that do not belong to one identity.
 
 Back up the whole `dbdir` while the node is stopped. The seed phrase alone restores the funds, but not the record of

@@ -1,6 +1,6 @@
 # Plan: v1 taker watchers that work, and watcher jobs that survive a restart
 
-**Status:** planning (step plan agreed, decisions D1–D9 answered on 2026-12-22) — **Last reviewed:** 2026-12-22
+**Status:** in progress (PR 0 to PR 6 merged: PRs #691, #698, #703, #706, #712, #713 and #715; left: step 0 item 4, the operator step for the watcher seed nodes after the release) — **Last reviewed:** 2026-12-26
 
 > **Context:** a watcher is a node that finishes a legacy (v1) swap for a taker that went offline. It claims the
 > maker payment with the taker's pre-signed claim once the secret is on chain, or it refunds the taker payment with
@@ -12,6 +12,9 @@
 > it. Then it keeps watcher jobs over a restart. Neither step changes a swap transaction or a swap message.
 > The reference behavior is CRD ch.09 §9.10A (items 1–21) with ch.09 R6a, R6b, R10b, R22–R24. This plan names
 > items of §9.10A as "item N".
+>
+> **Note (2026-12-26).** The other coin families and the maker-side job, left out here, are taken up in plan
+> [`v1-watchers-more-families`](v1-watchers-more-families.md), together with the watcher follow-ups.
 
 ## Scope
 
@@ -247,18 +250,22 @@ case of item 7.2 by resume stage, including the cases where the reference fails 
 
 ### PR 4: switch on
 
-- `is_supported_by_watchers` is true for UTXO-standard when the coin holds its private key (a single key or a
-  software HD key; not a hardware or external signer), and for BCH and QTUM.
+- `is_supported_by_watchers` is true for UTXO-standard, BCH and QTUM when the coin holds its private key (a single
+  key or a software HD key; not a hardware or external signer); maintainer's decision of 2026-12-23. The same flag
+  decides the watcher's subscription and admission.
 - CHANGELOG, `docs/GLEEC_COMPATIBILITY.md` (watchers now work between both implementations; Reloaded differences),
   the operator documentation of `is_watcher`, `use_watchers` and `watcher_conf`, including that a watcher on a coin's
   own daemon needs that daemon to keep a transaction index.
 - The lab rows run on this build before the PR is marked ready.
 
+Built in PR #712.
+
 ## Step 2: jobs that survive a restart
 
 ### PR 5: stored jobs
 
-- Each job is stored in a new table of the node's swap database once its fee check has passed. A job that fails
+- Each job is stored once its fee check has passed, in a Reloaded-own file next to the node's swap database (ch.44
+  R44.9.5 allows no Reloaded table in `MM2.db`; ch.09 §9.10B, status note of 2026-12-24). A job that fails
   before that leaves no row. The row holds the job's end (PR 2, "The job's end") and the furthest check the job
   has passed: the fee check, or the payment check.
 - At start-up, after the coins of a stored job are enabled, each stored job resumes after the furthest check it
@@ -273,11 +280,33 @@ case of item 7.2 by resume stage, including the cases where the reference fails 
 - D1's interval moves to 600 s.
 - The browser build keeps jobs in memory only (D8).
 - An RPC `watcher::jobs` (mmrpc 2.0) lists the stored jobs: swap id, coins, state, end time, outcome. It shows no
-  transaction bytes. This can be a separate PR 6 if PR 5 grows large.
+  transaction bytes. It is a separate PR 6.
+- A stored job refuses the same payload until its row is deleted, 7 days after the job's end (maintainer's decision
+  of 2026-12-24).
 
 Tests: a stored job survives a restart in each state and ends with the same outcome; a restart after start + 4/5 of
 the lock duration, while the job searches for the spend, still refunds at start + 1.5 ×; a duplicate after a restart is
-refused; the deletion after 7 days; the database migration on an existing database.
+refused; the deletion after 7 days; an existing file is opened as it is, and a newer layout is refused.
+
+Built in PR #713.
+
+### PR 6: listing the stored jobs
+
+- The RPC `watcher::jobs` (mmrpc 2.0, native builds only) lists the stored jobs one page at a time: swap id,
+  coins, state, end time, when and how the job ended, and the id of the watcher's own claim or refund. It shows no
+  payload, no transaction bytes and no key.
+- It opens the file read-only and never creates it, so a node that is not a watcher creates no file; without a
+  file the list is empty.
+- `limit` (default 50, at most 500, 0 for the count only), `page_number`, `include_ended` (default `true`). The
+  jobs not ended come first, then the ended ones, latest first. A stored row this build cannot show is skipped with
+  one warning per call, and `total` still counts it.
+- Errors: a `limit` above 500 (400); a file of a newer layout, and a file that cannot be read (500).
+
+Tests: every field and outcome; the order and the filter; paging, `total` and the request defaults; the limit; a
+missing file, which is not created; the rows of an earlier run on a node without `is_watcher`; a newer layout; a file
+that cannot be read; a row this build cannot show; no payload, key, fee or payment identifier in the answer.
+
+Built in PR #715.
 
 ## Reloaded behavior (invisible to peers)
 

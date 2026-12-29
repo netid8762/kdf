@@ -19,13 +19,20 @@ The right column names where the detail is. "CHANGELOG" means the section of tha
 | A legacy taker swap that cannot send its claim stays unfinished and keeps trying; its status shows `claim_retry`, and `recoverable` can be true for a swap that is not finished. | CHANGELOG, Changed, Swaps: "A taker keeps claiming the maker payment…" and "`recover_funds_of_swap` starts a try at once…" |
 | A swap that ended as failed can get its funds later; `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` then show `recovered_later`, and the swap stays a failed one. | CHANGELOG, Changed, Swaps: "The node opens swaps again that ended while the taker could not claim." |
 | A swap can end with `MakerPaymentRefundFailed` or `TakerPaymentRefundFailed` although its refund was sent; the event text names the refund, and `recovered_later` shows it once it is confirmed. | CHANGELOG, Changed, Swaps: "A refund of the node's own payment goes out on one host's answer…"; Divergences: "A refund of the own payment can go out on one host's answer." |
-| Six send-failure events of a legacy swap can carry `failed_tx`, and `MakerPaymentSpendFailed` is written only for a refund. | CHANGELOG, Changed, Swaps: "A failed send in a legacy swap names its transaction…" |
+| A version-two swap whose refund went out on one host's answer ends with `Aborted` and a reason that names the refund; `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` carry `recovered_later` for version-two swaps too. | CHANGELOG, Changed, Swaps: "A refund of the node's own payment in a version-two swap goes out on one host's answer as well." and "`recovered_later` is given for version-two swaps too."; Divergences: "The same holds for version-two swaps, with `recovered_later` in their answers." |
+| In `my_swap_status`, `my_recent_swaps`, `active_swaps` and the swap-status event stream, each event of a version-two swap is an object with `event_type` and `event_data`; two events and some members have new names. | CHANGELOG, Breaking changes: "The events of a version-two swap have a new form in the answers."; Divergences: "A version-two swap record moves to KDF Reloaded, not back." |
+| Five send-failure events of a legacy swap can carry `failed_tx`, and `MakerPaymentSpendFailed` is written only for a refund. | CHANGELOG, Changed, Swaps: "A failed send in a legacy swap names its transaction…" |
 | `my_swap_recovery_status` answers the bytes of a claim transaction only with `"include_claim_bytes": true`. | CHANGELOG, Breaking changes: "`my_swap_recovery_status` gives the bytes of a claim transaction only on request." |
 | `recover_funds_of_swap` no longer refuses a finished swap for its recorded claim before it looks at the chain, and can send the claim again. | CHANGELOG, Changed, Swaps: "The recovery of a finished legacy swap looks at its confirmed claim again." |
-| An own maker order can be paused or hidden without being canceled; `my_orders`, `order_status`, `setprice` and `update_maker_order` show `paused`, `paused_reason` and `published_min_base_vol`. | CHANGELOG, Breaking changes: "A BTC order that is small for the current network fee…"; Changed: "`my_orders` and `order_status` say why an order is paused." |
+| An own maker order can be paused or hidden without being canceled; `my_orders`, `order_status`, `setprice` and `update_maker_order` show `paused`, `paused_reason` and `published_min_base_vol`. After a restart, a saved maker order whose balance or fee read failed stays paused instead of being canceled. | CHANGELOG, Breaking changes: "A BTC order that is small for the current network fee…"; Changed: "`my_orders` and `order_status` say why an order is paused." and "A failed balance or fee read no longer cancels a saved maker order…" |
+| On BTC and the other UTXO coins whose fee is read from the network, `buy`, `sell`, `setprice` and `trade_preimage` refuse a volume below 40 times the coin's current claim fee, with the existing volume-too-low error. | CHANGELOG, Breaking changes: "A new order on BTC and the other coins with a network fee is refused…" |
 | A UTXO swap is not started, and a UTXO withdraw is refused, when too many of the wallet's transactions wait for a block. | CHANGELOG, Breaking changes: "UTXO coins whose nodes have no unconfirmed-chain limit…" and "A withdraw is refused when it would take a place a running swap needs." |
 | An EVM coin pauses its orders and refuses a new swap while fewer than two of its hosts can read the swap history. | CHANGELOG, Breaking changes: "An EVM coin pauses its orders…"; Divergences: "An EVM swap starts only with hosts that can read the swap history." |
 | Activating a TRON coin that can trade is refused without `swap_contract_address`. | CHANGELOG, Breaking changes: "Activating a TRON coin that can trade now needs `swap_contract_address`." |
+| Activating a TRON coin is refused when a node entry's `headers` sets `Host`, `Content-Length`, `Transfer-Encoding` or `Connection`; the new EVM node `headers` and `node_headers` refuse the same names. | CHANGELOG, Breaking changes: "A TRON node entry that sets `Host`…" |
+| A taker swap of UTXO, BCH or QTUM coins records the event `WatcherMessageSent` after `TakerPaymentSent`, and a claim or refund by a watcher shows in the swap's status, also while the swap runs. | CHANGELOG, Changed, Swaps: "Swap watchers now work for UTXO coins, BCH and QTUM."; Divergences: "Swap watchers work for UTXO, BCH and QTUM coins, with Reloaded differences." |
+| The new method `watcher::jobs` (`mmrpc: "2.0"`, native builds only) lists the jobs a watcher keeps over a restart. | CHANGELOG, Added, Swaps: "A watcher's stored jobs can be listed." |
+| A legacy swap that finishes with success shows `maker_coin_usd_price` and `taker_coin_usd_price` in `my_swap_status` and `my_recent_swaps`, as a decimal string or `null`. | CHANGELOG, Changed, Swaps: "A finished legacy swap keeps its fiat prices…" |
 | Activating a UTXO, BCH or QTUM coin over Electrum is refused when its chain time cannot be read. | CHANGELOG, Breaking changes: "A UTXO coin whose chain time cannot be read is refused at activation." |
 | The refusal of header verification for a header layout without a known block hash has a new error text. | CHANGELOG, Breaking changes: "The refusal of header verification…" |
 
@@ -107,13 +114,21 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
 - For a legacy swap, a recovery entry written before the broadcast, a recovery preview, and a repeated recovery that answers the recorded transaction (CRD ch.51 §51.6J): on the UTXO coins of the common swap path and on shielded coins, a recovery writes its entry with the built transaction before the broadcast and then tells `accepted`, `refused` or `unknown`; `my_swap_recovery_status` with `include_recovery_preview` tells what a recovery would do now and sends nothing; `recover_funds_of_swap` with `use_recorded_tx` answers or broadcasts again the transaction already in the record; a claim or refund that the swap's own run could not send gets an entry with `origin` `swap`. Both members are optional, and a request without them is answered as before. This is a Reloaded addition.
 - A record of the recovery attempts of a swap and the read-only method `my_swap_recovery_status` (CRD ch.51 §51.6H): each `recover_funds_of_swap` call leaves an entry (stage, whether a transaction was sent, action, coin, transaction, error text) in a file per swap under `SWAPS/RECOVERY/`, which survives a restart; the method answers from the saved swap and that record without asking a server. The saved swap is not changed and nothing is sent to a peer. This is a Reloaded addition.
 - The transaction of a failed send in the failure events of a legacy swap (CRD ch.51, status notes of 2026-12-14
-  after R50A, after R105 and in §51.6I): six send-failure events gain the optional member `failed_tx` with the id
-  and the bytes of the transaction whose send failed. The stored record holds both; the answers about a node's own
-  swaps, the swap-status event stream and the published swap report give the id with an empty `tx_hex`;
-  `my_swap_recovery_status` lists them in `failed_sends`, with the bytes of a payment or a refund, and with the
-  bytes of a claim when the request sets `include_claim_bytes`. The same request member decides whether the claims
-  in `attempts` and `recorded_by_swap` of that answer have their bytes. The CRD records no such member for GLEEC KDF.
-  This is a Reloaded addition.
+  after R50A, after R105 and in §51.6I): five send-failure events gain the optional member `failed_tx` with the id
+  and the bytes of the transaction whose send failed; `MakerPaymentSpendFailed` does not carry it. The stored record
+  holds both; the answers about a node's own swaps, the swap-status event stream and the published swap report give
+  the id with an empty `tx_hex`; `my_swap_recovery_status` lists them in `failed_sends`, with the bytes of a payment
+  or a refund, and with the bytes of a claim when the request sets `include_claim_bytes`. The same request member
+  decides whether the claims in `attempts` and `recorded_by_swap` of that answer have their bytes. The CRD records
+  no such member for GLEEC KDF. This is a Reloaded addition.
+- The raised fee of a pending claim of a legacy swap (CRD ch.51, third status note of 2026-12-20, status notes of
+  2026-12-21 and 2026-12-23 at the end of §51.6M): while a claim waits to be mined, the node sends it again with a
+  higher fee on a fixed schedule. On EVM coins this is on by default, under the same nonce; the new coin setting
+  `claim_fee_raise_cap` of an ERC20 token replaces the token's cap, and `0` turns the raises off. On UTXO coins it is
+  off unless the coin entry sets the new `claim_replaceable` to `true`, which makes every claim of a legacy swap on
+  the coin signal replaceability (BIP 125). No message between the two nodes changes. Reloaded-original; the
+  reference was not checked. See [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#claim-fee-raises), "Claim fee
+  raises". Detail: PR #683, PR #688, PR #707.
 - A readiness check before a swap starts (CRD ch.51 §51.6G, status note of 2026-11-26): a maker answers a taker's request only while both coins' swap reads can be agreed, and pauses the announcement of its orders with a coin that cannot; a taker refuses `buy`/`sell` and stops before the taker fee in that case. This is a Reloaded addition.
 - The readiness check also reads the chain time (the median time past) of a UTXO coin from as many servers as a refund needs, and starts no swap when it cannot be read (CRD ch.51, second status note of 2026-12-17 under R100). GLEEC KDF's behavior here was not checked. This is a Reloaded addition.
 - A check of the room in the chain of unconfirmed transactions (PR #636; CRD ch.51, status note of 2026-12-15 before §51.7): a UTXO coin starts no swap and sends no withdraw when the wallet's chain of unconfirmed transactions has no room for the sends it needs, counting the places running swaps have reserved and keeping two free. The limit is 25 for every UTXO coin; `unconfirmed_chain_limit` in the coin's entry sets another one, and `0` turns the check off. A maker without room does not answer a taker's request. Among unconfirmed outputs, those with the shortest chain are spent first. This is a Reloaded addition.
@@ -450,9 +465,11 @@ The developer-facing rule (mandatory for AI assistants, strong recommendation fo
   EVM coin or ERC20 token, each configured node of the platform: its host-only name and position, its hold, whether it
   serves `eth_getLogs`, how its logs are read now, the state of its filter route and its log window, how deep it was
   seen to read, whether the swap contract and fee calls work,
-  its last check, and whether it can read the swap history; plus the swap depth and the number of able hosts. It is
-  read-only and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19
-  after D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21.
+  its last check, whether it can read the swap history, and the requests sent to it since activation, by method;
+  plus the swap depth, the number of able hosts and the same request counts by what started them. It is read-only
+  and sends nothing to a node. GLEEC KDF has no such request. Contract: CRD ch.64, status note of 2026-12-19 after
+  D64.3; ch.35, status note of 2026-12-19 after T35.56; for the filter route, ch.64, status note of 2026-12-21; for
+  the request counts, ch.35, status note of 2026-12-26 after T35.67.
 - **API keys in request headers for EVM nodes, and request headers by host.** An entry of an EVM `nodes` list may
   carry a `headers` object that goes to that node only, as a TRON entry already can. The top-level `MM2.json` key
   `node_headers` maps a host to headers that go to every `https` node of exactly that host, on EVM and TRON coins; a
@@ -487,6 +504,50 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   an entry with `"sent_on_one_host": true`. Claims, reads of the counterparty's payment and reads that conclude keep
   the rule above. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer
   validates changes. CRD ch.51 §51.6G, status note of 2026-12-19.
+- **The same holds for version-two swaps, with `recovered_later` in their answers.** KDF Reloaded's version-two swap
+  engine sends a refund of the node's own payment on one host's answer in `recover_funds_of_swap` and, once the
+  bounded wait has run out, in its three refund steps, which then end in `Aborted` with their usual reason. A
+  version-two swap that cannot get two agreeing hosts before it has reached a refund step (for example, with two
+  hosts listed, one stops answering before the lock time of the taker payment and stays silent for the hour after it)
+  does not get there and ends in `Aborted` without a refund. `recover_funds_of_swap` then runs one attempt of the
+  refund step that holds the funds, under the same one-host rule (CRD ch.51, status notes of 2026-12-26). The taker's
+  refund of its funding before the lock time, which reveals the taker's secret, always needs two agreeing hosts.
+  `my_swap_status`, `my_recent_swaps` and `my_swap_recovery_status` carry `recovered_later` for a failed version-two
+  swap too. This is a Reloaded addition and makes no parity claim; no message and no transaction a peer validates
+  changes. CRD ch.52, status note of 2026-12-22 after R34.
+- **A version-two swap record moves to KDF Reloaded, not back.** KDF Reloaded loads and finishes a version-two swap
+  that GLEEC KDF started and saved (CRD ch.52 §52.10A), and writes the swap's further events in the same form. Three
+  things differ. Before it resumes such a swap, KDF Reloaded checks that the stored secret hash belongs to the stored
+  secret and refuses the swap otherwise; GLEEC KDF does not read the stored hash. A code `1` whose hash matches
+  SHA-256 reads as SHA-256 (the meaning earlier KDF Reloaded builds gave that code); this second meaning is
+  deprecated. A record KDF Reloaded writes can hold its own reason `InternalError` and members GLEEC KDF does not
+  know, so GLEEC KDF may no longer load it. The amounts of a version-two swap in the status answers carry a
+  `decimal` cut at the coin's decimals; `rational` and `fraction` are exact. No switch; decided by the maintainer on
+  2026-12-22. CRD ch.52, status note of 2026-12-22 after §52.10A.
+- **A version-two swap counts a send its node already has as sent.** For each transaction of a version-two swap that
+  spends a swap output (both claims, the move of the taker funding into the taker payment, the two maker refunds and
+  the three taker refunds), on UTXO and EVM coins, KDF Reloaded counts an answer that the node already has the
+  transaction as sent, and after any other send error asks the node once more for the transaction by its id; one it
+  shows counts as sent too. Only otherwise does the step fail as before. GLEEC KDF's behavior on this point was not
+  checked. Nothing a peer validates changes. No switch. PR #745; CRD ch.52, status note of 2026-12-28 after R44.
+- **The version tag of an order says whether this node can run a version-two swap for the pair.** With
+  `use_trading_proto_v2` set to `true`, KDF Reloaded puts the tag `2` on a new order or request only when it can run
+  a version-two swap for the pair (in this release, two standard UTXO coins), and `1` otherwise; GLEEC KDF's tag
+  follows the setting alone. A GLEEC KDF peer runs a legacy swap when either tag is `1`, so every match still starts.
+  KDF Reloaded refuses, before anything moves, a tag other than `1` or `2` (which no GLEEC KDF peer sends) and a
+  version-two match it cannot run. A version-two swap releases its topic, inbox and reserved amounts on every exit,
+  and a taker checks its free chain places before the start. No switch. PR #748; CRD ch.13, status note of 2026-12-28
+  at the end of §13.7B; ch.52, status note of 2026-12-28 after R5.
+- **A version-two swap starts only between two KDF Reloaded nodes.** KDF Reloaded adds the capability key `swap_v2_1`
+  to the protocol information of each coin it can run a version-two swap with (in this release, a standard UTXO coin
+  with `use_trading_proto_v2` set to `true`). A request carries the tag `2` only when every order it can match
+  declares the key for both coins, a reservation carries `2` only for such a request, and a swap starts as version
+  two only when the other side declared the key for both coins; otherwise it is a legacy swap. GLEEC KDF never
+  declares the key, so every match with it runs the legacy swap, also when both nodes set `use_trading_proto_v2`.
+  GLEEC KDF reads only the address format at the start of the protocol information, so it accepts the longer value
+  and shows the same address. A KDF Reloaded taker that sent `2` does not connect a reservation with `2` that lacks
+  the key. No switch. PR #758; CRD ch.13, status note of 2026-12-28 *Version two only between nodes of this
+  project*; ch.59, status note of 2026-12-28 at the end of §59.4A.
 - **The legacy taker looks for the maker's claim while it waits for its own payment's confirmations.** GLEEC KDF's taker looks for the maker's claim of the taker payment at once (CRD ch.51 R30). KDF Reloaded's taker keeps a wait for its own payment's confirmations and runs the same search alongside it: a claim found during the wait ends it and the taker claims the maker payment, and a wait that fails is only logged, so the search goes on until the payment's lock time as GLEEC KDF's does. The taker no longer records `TakerPaymentWaitConfirmFailed`; a record stored with it still finishes through the refund chain. No peer observes the difference (no wire message, RPC shape or transaction changes). No switch; decided by the maintainer on 2026-12-12. CRD ch.51 R30, status note of 2026-12-12.
 - **A legacy swap whose own EVM payment the swap contract shows refunded ends as refunded without the refund's log.** When no node of an ETH or ERC20 coin returns the `SenderRefunded` log of the swap's own payment, KDF Reloaded reads the contract's state and stored payment hash of that payment at a confirmed block. When they show it refunded by its sender, the swap ends with `TakerPaymentRefunded` or `MakerPaymentRefunded`. The event carries an empty `tx_hex` and `tx_hash` when no node returned the refund's transaction. An EVM maker also makes this read once before it sends its refund. A client that reads the refund's transaction hash from the swap's events gets an empty one in this case. GLEEC KDF's behavior in this case was not checked. Nothing a peer validates changes. No switch. CRD ch.51, status note of 2026-12-19 after R118.
 - **A legacy swap confirms its own claim, sends it again, and does not refund after it.** After its claim of the maker payment, a KDF Reloaded taker reads the claim's confirmation, with the confirmation count the swap uses for the maker coin, until the later of the maker payment's lock time and the start of that wait, plus 3700 seconds. A claim that was mined but failed (EVM, QRC20) is sent again, by the taker and by the maker, up to three times per run with 1.5, 2 and 3 times the normal gas limit, each time after a look that shows the payment still unspent; an unconfirmed UTXO-based or Sia claim is broadcast again every ten minutes. A taker whose claim is still not confirmed ends with `MakerPaymentSpendConfirmFailed` and stays recoverable. It never refunds a taker payment the maker has spent, and a taker that resumes after a failed claim send claims again. GLEEC KDF waits for the taker's claim until the taker payment's lock time plus 3700 seconds, enters the taker's refund chain when that wait fails, and does not send a claim again on either side. `recover_funds_of_swap` gives the same answers as GLEEC KDF for every record GLEEC KDF writes; in addition it sends a maker's claim again when that claim reads as mined and failed while the taker payment is unspent. Nothing a peer validates changes. No switch. CRD ch.51 §51.6L (R128 to R139).
@@ -1285,6 +1346,35 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   not checked. No message between the peers and nothing that a peer validates changes, so no switch exists. Detail:
   PR #648; CRD ch.51, status note of 2026-12-17 after R29.
 
+- **Swap watchers work for UTXO, BCH and QTUM coins, with Reloaded differences.** A watcher finishes a legacy
+  swap for a taker that went offline. `is_watcher`, `use_watchers` and `watcher_conf` mean the same as in GLEEC
+  KDF, and watchers work between both implementations. A coin takes part only when it holds its own private key,
+  for the three families alike; a coin activated with a hardware wallet does not, also not on a watcher. Siacoin
+  no longer takes part, as in GLEEC KDF. Both hand the swap data right after the taker payment and then every
+  600 seconds while the taker waits; a KDF Reloaded taker also hands it once before its payment is sent and at
+  once when a swap resumes. Its data carries one more position, the maker's key on the taker coin, which GLEEC
+  KDF watchers ignore, so a swap whose HD maker holds different keys on its two coins is finished only by KDF
+  Reloaded watchers. It records a watcher's claim or refund also while the swap runs, and logs a warning where
+  GLEEC KDF fails to load the swap. A KDF Reloaded watcher listens on every activation route, limits its jobs (64
+  per taker key, 512 in total), needs a transaction index on a coin's own daemon, tries failed reads and refused
+  sends again until the job ends (30 days after the maker payment's lock time), and refuses swap data whose
+  start lies more than 10 minutes ahead. It keeps its jobs over a restart, in a file of its own next to `MM2.db`
+  (GLEEC KDF keeps none), and a job's record refuses the same swap data until 7 days after the job ended, where a
+  watcher that keeps its jobs only in memory starts a new job when the data comes again. The KDF Reloaded method
+  `watcher::jobs` (native builds only) lists the stored jobs. A KDF Reloaded watcher also sends the maker's claim
+  of the taker payment again, as the same bytes, at each search interval until that claim is confirmed or the job
+  ends; after a refund, it does so instead of its own refund until its refund deadline, the maker payment's lock
+  time less one margin of each coin (3 average block times, at least 60 seconds, 600 seconds without an average
+  block time). It claims the maker payment at once only on a final maker's claim of the taker payment, or when
+  the wait for the taker's own claim ends before the taker payment's lock time; with a claim that is not final
+  it waits, at the latest until its claim deadline, one margin of the maker coin before the maker payment's lock
+  time, and when the maker payment is refunded it refunds the taker payment. Each job makes its own waits 0 to 10
+  percent longer, so that the watchers of one swap do not act at the same moment; the deadlines and the job's end
+  are never delayed, and the deadlines win over `watcher_conf`. No transaction changes, so no switch exists for
+  these differences; row in [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md), operator settings in
+  [`docs/NETWORK_CONFIG.md`](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PRs #712, #713, #715, #730, #739, #742
+  and #757; plan [`v1-taker-watchers`](docs/plans/v1-taker-watchers.md); CRD ch.09 §9.10B and its status notes.
+
 ### Removed / disabled in KDF Reloaded
 
 - iOS build target removed from the alpha release matrix.
@@ -1463,14 +1553,6 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   activation can produce such a policy yet, so the second refusal only guards
   the policies that come later. No switch exists. CRD ch.36 R36.1.2, ch.35
   R35.2.7. PR #319.
-- **A node does not watch swaps of UTXO, BCH and QTUM coins.** The checks a
-  watcher runs are not implemented for these coins yet, so a node with
-  `is_watcher` set does not subscribe to their watcher topics. GLEEC KDF
-  watches swaps of these coins, and does not watch Siacoin swaps, which KDF
-  Reloaded does. No switch exists. Watching for these coins is planned to
-  return with the taker-side watcher hand-off. See
-  [`docs/GLEEC_COMPATIBILITY.md`](docs/GLEEC_COMPATIBILITY.md) and
-  [CRD ch.09 R17](docs/reloaded-rewrite/09-watcher-reward-infrastructure.md).
 
 ### Work in progress
 
@@ -1491,8 +1573,8 @@ These are divergences from GLEEC KDF that no compatibility switch reverses in th
   (it refused and broadcast nothing); the chain-reading recovery of a Siacoin
   payment has unit tests only.
   Still open: the V2 swap protocol is not implemented for SC (ch.20 D5,
-  V1 only); a watching node can refund but not spend a Siacoin payment for
-  the taker (ch.20 D7); the fixed 0.00002 SC swap fee is a watch item (ch.20
+  V1 only); Siacoin does not take part in swap watching until a Siacoin
+  analysis (ch.09 §9.10B B1); the fixed 0.00002 SC swap fee is a watch item (ch.20
   R-S11); Siacoin in a browser (WASM) build is untested.
 - The hash of the passphrase text under an HD login. Each coin swaps with its own key, and the node trades under the internal key, the key `get_public_key` reports, as in GLEEC KDF (CRD ch.05 §5.12C and §5.12D; PRs #250, #254). KDF Reloaded still keeps the passphrase hash for three things: the swaps an earlier build started with it, a Lightning node's seed, and the activation of BCH with its tokens, until plan item H7 moves that to the coin key. GLEEC KDF never uses that hash under an HD login. Tendermint is no longer on the list: under an HD login `enable_tendermint_with_assets` and `task::enable_tendermint` derive the coin's key from the seed at the coin's `derivation_path` extended by `path_to_address` (default account 0, `External`, address 0), as GLEEC KDF does and as other wallets derive a Cosmos address (`m/44'/118'/0'/0/0` for ATOM), and the coin's public key is derived from that key. A coin configuration without `derivation_path`, or a `path_to_address` that cannot be derived, fails the activation with `PlatformCoinCreationError`. An iguana login does not change. There is no switch. The address of a Tendermint coin under an HD login changes at the upgrade, so funds on the old address are moved first (see the changelog's upgrade note). Plan [`hd-key-unification`](docs/plans/hd-key-unification.md) and [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md); CRD ch.05 R46, ch.36 R36.1.2 and R36.1.4 step 3. PR #319.
 - **Legacy `enable` and `electrum` under an HD login.** Today KDF Reloaded binds such a coin to the internal key and answers with that key's address. GLEEC KDF builds the coin with the coin's own HD key at `path_to_address` under its `derivation_path`, registers it, and then fails the response; the coin stays enabled. Planned: KDF Reloaded binds the coin's own HD key in the same way and answers successfully with its address. A compatibility switch, on by default, keeps that answer; switched off, the node fails the response as GLEEC KDF does. The switch is named when the work lands. In both positions the address such a coin shows changes at that upgrade, so funds on the old address are moved to an HD address first. A coin configuration without `derivation_path` fails this activation at GLEEC KDF; KDF Reloaded's answer for it is settled with the work. Plan [`hd-key-unification`](docs/plans/hd-key-unification.md), item H7; CRD ch.55 R55.4.10.
@@ -1647,6 +1729,10 @@ behavior, except for `swap_key_check`; the row of each switch in
   that key too, so the check refuses nothing; `false` only turns off the guard.
 - `fee_estimate_cache_secs: 0`, with no per-coin value — no fee reading is reused between
   requests.
+- `balance_cache_secs: 0` in the entry of every EVM coin — every balance and allowance read sends its request; by
+  default `my_balance` and the order-time checks take them from a cache that lives up to 60 seconds and that every
+  own broadcast of the platform drops. The request keys `fresh` of `my_balance` and `cached` of
+  `get_token_allowance` are Reloaded additions; a request without them is answered in the same form as before.
 - `electrum_spread_reads: false` — every read-only Electrum query goes to the highest-ranked
   connected server first. The near factor `electrum_spread_near_factor` and the near offset
   `electrum_spread_near_offset_ms`, which limit spreading to the servers with the shortest round

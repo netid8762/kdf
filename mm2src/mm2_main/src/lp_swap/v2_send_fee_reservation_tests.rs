@@ -5,8 +5,8 @@
 //! saved log, over UTXO coins whose daemon does not answer (nothing here asks it).
 
 use super::maker_swap_v2::{MakerSwapDbRepr, MakerSwapEvent, MakerSwapStateMachine, SerializableKeypairBytes};
-use super::swap_v2_common::{MakerSwapStorage, StoredMakerNegotiationData, StoredTakerNegotiationData,
-                            StoredTxPreimage, SwapRecreateCtx, TakerSwapStorage};
+use super::swap_v2_common::{MakerSwapStorage, StoredMakerNegotiationData, StoredTakerNegotiationData, StoredTradeFee,
+                            StoredTx, StoredTxPreimage, SwapRecreateCtx, TakerSwapStorage};
 use super::taker_swap_v2::{TakerSwapDbRepr, TakerSwapEvent, TakerSwapStateMachine};
 use super::{get_locked_amount, SwapConfirmationsSettings};
 use coins::utxo::utxo_standard::UtxoStandardCoin;
@@ -29,6 +29,11 @@ const SEND_FEE: &str = "0.001";
 const HEADROOM: &str = "0.002";
 
 fn num(s: &'static str) -> MmNumber { MmNumber::from(s) }
+
+/// A stored trade fee of `amount` paid in `coin`, not out of the trading volume (CRD ch.52 §52.10A item 4). The
+/// machines take the reservable part from the `*_reservable` members and the fee coin from the trading coin's
+/// platform, so the stored coin only names the coin the fee is meant in.
+fn fee(coin: &str, amount: &'static str) -> StoredTradeFee { StoredTradeFee::of_coin(coin, num(amount)) }
 
 fn node() -> MmArc { node_on(8762) }
 
@@ -87,8 +92,8 @@ fn maker_initialized(send_fee: &'static str) -> MakerSwapEvent {
     MakerSwapEvent::Initialized {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
-        maker_payment_trade_fee: num(SEND_FEE),
-        taker_payment_spend_trade_fee: num(HEADROOM),
+        maker_payment_trade_fee: fee("M", SEND_FEE),
+        taker_payment_spend_trade_fee: fee("T", HEADROOM),
         taker_payment_spend_headroom: num(HEADROOM),
         maker_payment_trade_fee_reservable: Some(num(send_fee)),
     }
@@ -99,7 +104,7 @@ fn maker_waiting_for_taker_funding() -> MakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        maker_payment_trade_fee: num(SEND_FEE),
+        maker_payment_trade_fee: fee("M", SEND_FEE),
     }
 }
 
@@ -108,8 +113,8 @@ fn maker_taker_funding_received() -> MakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        taker_funding: BytesJson::from(vec![0xAA]),
-        maker_payment_trade_fee: num(SEND_FEE),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
+        maker_payment_trade_fee: fee("M", SEND_FEE),
     }
 }
 
@@ -119,8 +124,8 @@ fn maker_payment_sent() -> MakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: maker_negotiation(),
-        maker_payment: BytesJson::from(vec![0xBB]),
-        taker_funding: BytesJson::from(vec![0xAA]),
+        maker_payment: StoredTx::with_fixed_hash(vec![0xBB]),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
         funding_spend_preimage: StoredTxPreimage {
             preimage: BytesJson::from(vec![0xCC]),
             signature: BytesJson::from(vec![0xDD]),
@@ -352,8 +357,8 @@ fn taker_initialized(send_fee: &'static str) -> TakerSwapEvent {
     TakerSwapEvent::Initialized {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
-        taker_payment_fee: num(SEND_FEE),
-        maker_payment_spend_fee: num(HEADROOM),
+        taker_payment_fee: fee("T", SEND_FEE),
+        maker_payment_spend_fee: fee("M", HEADROOM),
         maker_payment_spend_headroom: num(HEADROOM),
         taker_payment_fee_reservable: Some(num(send_fee)),
     }
@@ -364,8 +369,8 @@ fn taker_negotiated() -> TakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: taker_negotiation(),
-        taker_payment_fee: num(SEND_FEE),
-        maker_payment_spend_fee: num(HEADROOM),
+        taker_payment_fee: fee("T", SEND_FEE),
+        maker_payment_spend_fee: fee("M", HEADROOM),
     }
 }
 
@@ -375,7 +380,7 @@ fn taker_funding_sent() -> TakerSwapEvent {
         maker_coin_start_block: 1,
         taker_coin_start_block: 2,
         negotiation_data: taker_negotiation(),
-        taker_funding: BytesJson::from(vec![0xAA]),
+        taker_funding: StoredTx::with_fixed_hash(vec![0xAA]),
     }
 }
 
@@ -665,23 +670,53 @@ fn t33_taker_dex_fee_unavailable_on_resume_reserves_the_volume_and_the_premium()
 /// send fee but not the dex fee, and accepts one that covers all four. The status note after R58, item 6: a dex fee
 /// that cannot be computed is an error, which the check turns into an abort before the initialisation event.
 ///
-/// The check's comparison runs in `Initialize::on_changed` after the coins were asked for their block, fees and
-/// balance, which the test coins cannot answer; this test drives the amount that comparison uses.
+/// The check runs in `Initialize::on_changed` after the coins were asked for their block and fees, which the test
+/// coins cannot answer; this test drives the amount the machine gives the check, and the check itself over a
+/// `TestCoin` taker coin whose balance is mocked. The check adds the send fee in the coin that pays it, here the
+/// taker coin.
 #[test]
 fn t33_taker_balance_check_requires_the_dex_fee() {
+    use super::check_balance::check_balance_for_v2_swap_start;
+    use coins::{CoinBalance, TestCoin, TradeFee};
+    use mocktopus::mocking::{MockResult, Mockable};
+
     let ctx = node();
     let (maker_coin, taker_coin) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
     let (sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized(SEND_FEE)]);
-    let required = sm.taker_start_required_balance(&num(SEND_FEE)).unwrap().to_decimal();
+    let required = sm.taker_start_required_amount().unwrap();
+    assert_eq!(required, num(TAKER_VOLUME) + taker_dex_fee() + num(TAKER_PREMIUM));
 
-    let without_dex_fee = (num(TAKER_VOLUME) + num(TAKER_PREMIUM) + num(SEND_FEE)).to_decimal();
-    assert!(without_dex_fee < required, "a balance without the dex fee is refused");
-    let all_four = (num(TAKER_VOLUME) + taker_dex_fee() + num(TAKER_PREMIUM) + num(SEND_FEE)).to_decimal();
-    assert!(all_four >= required, "a balance with all four is accepted");
-    assert_eq!(all_four, required);
+    let send_fee = TradeFee {
+        coin: "T".to_owned(),
+        amount: num(SEND_FEE),
+        paid_from_trading_vol: false,
+    };
+    let spend_fee = TradeFee {
+        coin: "M".to_owned(),
+        amount: num(HEADROOM),
+        paid_from_trading_vol: true,
+    };
+    let without_dex_fee = num(TAKER_VOLUME) + num(TAKER_PREMIUM) + num(SEND_FEE);
+    let all_four = num(TAKER_VOLUME) + taker_dex_fee() + num(TAKER_PREMIUM) + num(SEND_FEE);
+    for (balance, accepted) in [(without_dex_fee, false), (all_four, true)] {
+        let spendable = balance.to_decimal();
+        <TestCoin as coins::MarketCoinOps>::my_balance.mock_safe(move |_| {
+            MockResult::Return(Box::new(futures01::future::ok(CoinBalance::new(spendable.clone()))))
+        });
+        let result = block_on(check_balance_for_v2_swap_start(
+            &ctx,
+            &sm.uuid,
+            &TestCoin::new("T"),
+            required.clone(),
+            send_fee.clone(),
+            &TestCoin::new("M"),
+            spend_fee.clone(),
+        ));
+        assert_eq!(result.is_ok(), accepted, "a balance of {balance:?}");
+    }
 
     let ctx = node_on(7777);
     let (maker_coin, taker_coin) = (utxo_coin(&ctx, "M"), utxo_coin(&ctx, "T"));
     let (sm, _) = taker_machine(&ctx, &maker_coin, &taker_coin, vec![taker_initialized(SEND_FEE)]);
-    assert!(sm.taker_start_required_balance(&num(SEND_FEE)).is_err());
+    assert!(sm.taker_start_required_amount().is_err());
 }

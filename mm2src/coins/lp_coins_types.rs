@@ -610,6 +610,18 @@ pub struct ValidatePaymentInput {
     pub try_spv_proof_until: u64,
     pub confirmations: u64,
 }
+
+/// The block lock that the swap machine asks of one payment on a coin whose payment lock is a block count (CRD ch.18
+/// R18.11.83, R18.11.84). The machine holds the seconds figure; the coin turns it into blocks with its own block time.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct PaymentBlockLock {
+    /// The seconds figure of this payment.
+    pub seconds: u64,
+    /// When a payment is validated: the payment may carry any block count that is at least the one the figure gives,
+    /// instead of exactly it.
+    pub at_least: bool,
+}
+
 /// Input for watcher-side taker fee validation (CRD ch.09 R10b, §9.10B B3).
 #[derive(Clone, Debug)]
 pub struct WatcherValidateTakerFeeInput {
@@ -1454,6 +1466,15 @@ impl Add for CoinBalance {
         }
     }
 }
+/// How a balance or allowance read of an order-time check is made (CRD ch.35, status note of 2026-12-27 after T35.69,
+/// item 1). Only the EVM family keeps a cache; every other coin reads as before whatever the mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadMode {
+    /// The read sends its request, as the plain reads do. Swap starts, swap state machines and `buy`/`sell` read so.
+    Fresh,
+    /// The read may be answered from the short-lived cache of the coin's platform (item 4).
+    Cached,
+}
 /// The approximation is needed to cover the dynamic miner fee changing during a swap.
 #[derive(Clone, Debug)]
 pub enum FeeApproxStage {
@@ -1499,12 +1520,20 @@ impl<'a> SwapTxTypeWithSecretHash<'a> {
     ///   - `TakerFunding`        : `taker_pub`, `maker_pub`
     ///   - `TakerPaymentV2`      : `taker_pub`, `maker_pub`
     ///   - `MakerPaymentV2`      : `maker_pub`, `taker_pub`
-    pub fn redeem_script(&self, time_lock: u32, first_pub: &keys::Public, second_pub: &keys::Public) -> script::Script {
+    ///
+    /// A version-two builder refuses a secret hash that is neither 20 nor 32 bytes, so this is an error then (CRD
+    /// ch.15, the status note after R6). The version-one arm builds as before and never fails.
+    pub fn redeem_script(
+        &self,
+        time_lock: u32,
+        first_pub: &keys::Public,
+        second_pub: &keys::Public,
+    ) -> Result<script::Script, String> {
         use crate::utxo::swap_proto_v2_scripts::{maker_payment_script, taker_funding_script, taker_payment_script};
         use crate::utxo::utxo_common::payment_script;
         match self {
             SwapTxTypeWithSecretHash::TakerOrMakerPayment { maker_secret_hash } => {
-                payment_script(time_lock, maker_secret_hash, first_pub, second_pub)
+                Ok(payment_script(time_lock, maker_secret_hash, first_pub, second_pub))
             },
             SwapTxTypeWithSecretHash::TakerFunding { taker_secret_hash } => {
                 taker_funding_script(time_lock, taker_secret_hash, first_pub, second_pub)

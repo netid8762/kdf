@@ -100,13 +100,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 #[path = "lp_swap/dex_fee.rs"] mod dex_fee;
 #[path = "lp_swap/display_amounts.rs"]
 pub(crate) mod display_amounts;
+#[path = "lp_swap/lock_choice.rs"] mod lock_choice;
 pub(crate) use recovery_bound::{recover_within, HtlcDetectionParams, RecoveryStage, RecoveryStages,
                                 RECOVER_FUNDS_TOTAL_BOUND};
 pub(crate) use refund_retry::{retried_refund_rejection, NON_FINAL_REFUND_RETRY_SECS};
 
 #[allow(unused_imports)]
 pub use dex_fee::{compute_dex_fee, compute_dex_fee_with_taker_pubkey, dex_fee_amount, dex_fee_amount_from_taker_coin};
-pub(crate) use dex_fee::{compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate, dex_fee_threshold};
+pub(crate) use dex_fee::{compute_dex_fee_v2_from_coin, compute_dex_fee_v2_with_taker_pubkey_from_coin, dex_fee_rate,
+                         dex_fee_threshold};
 #[path = "lp_swap/evidence_wait.rs"] mod evidence_wait;
 #[path = "lp_swap/kept_send_follow.rs"] mod kept_send_follow;
 #[path = "lp_swap/legacy_claim_wait.rs"] mod legacy_claim_wait;
@@ -119,6 +121,7 @@ mod recorded_refund_wait_tests;
 #[path = "lp_swap/max_maker_vol_rpc.rs"] mod max_maker_vol_rpc;
 #[path = "lp_swap/my_swaps_storage.rs"] mod my_swaps_storage;
 #[path = "lp_swap/one_host_followup.rs"] mod one_host_followup;
+#[path = "lp_swap/one_host_v2.rs"] mod one_host_v2;
 #[path = "lp_swap/payment_retry.rs"] mod payment_retry;
 #[path = "lp_swap/pubkey_banning.rs"] mod pubkey_banning;
 #[path = "lp_swap/recovery_bound.rs"] mod recovery_bound;
@@ -144,7 +147,16 @@ mod swap_v2_pb;
 #[path = "lp_swap/nft_maker_swap_v2.rs"]
 pub mod nft_maker_swap_v2;
 #[path = "lp_swap/swap_v2_common.rs"] pub mod swap_v2_common;
+#[path = "lp_swap/swap_v2_record.rs"] pub mod swap_v2_record;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_record_tests.rs"]
+mod swap_v2_record_tests;
 #[path = "lp_swap/swap_v2_rpcs.rs"] pub(crate) mod swap_v2_rpcs;
+#[path = "lp_swap/swap_v2_start.rs"]
+pub(crate) mod swap_v2_start;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/swap_v2_start_tests.rs"]
+mod swap_v2_start_tests;
 #[path = "lp_swap/swap_versioning.rs"] pub mod swap_versioning;
 #[path = "lp_swap/swap_watcher.rs"] pub mod swap_watcher;
 #[path = "lp_swap/taker_swap.rs"] mod taker_swap;
@@ -155,6 +167,17 @@ pub(crate) mod unfinished_swaps_view;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 #[path = "lp_swap/v2_send_fee_reservation_tests.rs"]
 mod v2_send_fee_reservation_tests;
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/v2_start_balance_tests.rs"]
+mod v2_start_balance_tests;
+// The tests of the cached balance and allowance reads listen on a loopback socket.
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[path = "lp_swap/evm_read_cache_tests.rs"]
+pub(crate) mod evm_read_cache_tests;
+// The browser build keeps no stored watcher jobs (plan D8 (a)), so the listing is native-only.
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "lp_swap/watcher_jobs_rpc.rs"]
+pub(crate) mod watcher_jobs_rpc;
 
 #[cfg(target_arch = "wasm32")]
 #[path = "lp_swap/swap_wasm_db.rs"]
@@ -421,6 +444,10 @@ struct SwapsContext {
     /// The node's watcher jobs: their entries, which keep a second job of the same swap from starting while one runs,
     /// and the limits of the fee checks and the jobs (CRD ch.09 §9.10B B6).
     pub(crate) watcher_jobs: Arc<swap_watcher::WatcherJobs>,
+    /// The store of the watcher jobs kept over a restart (CRD ch.09 §9.10B B12), opened when first needed; `None` when
+    /// its file cannot be opened.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) watcher_store: std::sync::OnceLock<Option<Arc<dyn swap_watcher::WatcherStore>>>,
     /// The swaps whose recovery record got a refund sent on one host's answer since the follow-up of such refunds
     /// last looked (`one_host_followup`).
     one_host_refunds: Mutex<HashSet<Uuid>>,
@@ -459,6 +486,8 @@ impl SwapsContext {
                 locked_amounts_v2: Mutex::new(HashMap::new()),
                 chain_place_holders: Mutex::new(HashMap::new()),
                 watcher_jobs: Arc::default(),
+                #[cfg(not(target_arch = "wasm32"))]
+                watcher_store: std::sync::OnceLock::new(),
                 one_host_refunds: Mutex::new(HashSet::new()),
                 #[cfg(target_arch = "wasm32")]
                 swap_db: ConstructibleDb::new(ctx),
@@ -2179,7 +2208,7 @@ mod secret_hash_algo_selection_tests {
     /// CRD ch.21 R21.B6, ch.51 R72: the selection over real coins of the EVM
     /// variant, which holds TRX and TRC20 next to ETH and ERC20.
     #[cfg(not(target_arch = "wasm32"))]
-    mod with_real_coins {
+    pub(crate) mod with_real_coins {
         use super::*;
         use coins::eth::eth_coin_from_conf_and_request;
         use coins::eth::tron::tron_coin_from_conf_and_request;
@@ -2211,7 +2240,7 @@ mod secret_hash_algo_selection_tests {
             MmCoinEnum::from(coin)
         }
 
-        fn trx(ctx: &MmArc) -> MmCoinEnum {
+        pub(crate) fn trx(ctx: &MmArc) -> MmCoinEnum {
             tron(
                 ctx,
                 "TRX",
@@ -2230,7 +2259,7 @@ mod secret_hash_algo_selection_tests {
 
         /// A loopback JSON-RPC node that answers every request with a string result, which is all the build of an
         /// EVM coin asks (the client version). Its thread stops when the value is dropped.
-        struct EvmStub {
+        pub(crate) struct EvmStub {
             url: String,
             stop: Arc<AtomicBool>,
         }
@@ -2272,7 +2301,7 @@ mod secret_hash_algo_selection_tests {
         }
 
         impl EvmStub {
-            fn start() -> Self {
+            pub(crate) fn start() -> Self {
                 let listener = TcpListener::bind("127.0.0.1:0").expect("bind the stub node");
                 let port = listener.local_addr().expect("local address").port();
                 listener.set_nonblocking(true).expect("non-blocking listener");
@@ -2299,7 +2328,7 @@ mod secret_hash_algo_selection_tests {
             }
         }
 
-        fn evm(ctx: &MmArc, node: &EvmStub, conf: Json) -> MmCoinEnum {
+        pub(crate) fn evm(ctx: &MmArc, node: &EvmStub, conf: Json) -> MmCoinEnum {
             let ticker = conf["coin"].as_str().unwrap();
             let protocol = CoinProtocol::from_conf_json(conf["protocol"].clone()).unwrap();
             let request = json::json!({
