@@ -247,6 +247,48 @@ PR 1a, Reloaded-original, no reference input:
 > sent or started only after a look at the maker payment; and the job ends 30 days after the maker payment's lock
 > time, which a resumed older row also gets stored. PR 1d is the last PR of Step 1 decided so far.
 
+PR 1e, Reloaded-original, no reference input (maintainer decisions of 2026-12-29):
+
+- **The wait for the refund keeps searching the taker payment.** A job that decided to refund waited only for the
+  taker coin to let the refund go, and slept a pause that the coin's answer gave in full. When the taker coin's
+  chain stalls, a maker's claim of the taker payment can wait in its mempool with the secret public, while the job
+  does not see it and so does not claim the maker payment before the maker payment's lock time. Now each round of
+  that wait searches the taker payment first, except the first, which uses the answer that led to the wait:
+  - a determined "not spent" goes on to the refundability check, and the refund is sent when the coin lets it go;
+  - a round whose search has no determined answer sends no refund, also when the coin would let it go;
+  - a maker's claim found leads where the wait for the spend would lead: from the taker lock time on, a final claim
+    to the claim of the maker payment and a claim that is not final to the wait after a claim, which applies the
+    rule of 2026-12-28;
+  - a refund found leads to the wait after a refund that the watcher did not send;
+  - a job that came to the refund wait because the maker payment was refunded has nothing to claim: a claim that is
+    not final does not hold its refund.
+- The pauses of that wait are cut like those of the waits that follow the taker payment: never longer than the
+  search interval, shorter from the refund deadline on, and a round at each deadline.
+- Tests: the stalled taker coin with the maker's claim found while the job waits, entered from the wait for the
+  spend and after a refund the watcher did not send; a final claim; an undetermined search while the coin lets the
+  refund go; the entry with the maker payment refunded; a refund found; the rounds at both deadlines.
+
+Planned follow-ups, Reloaded-original, no reference input (maintainer decisions of 2026-12-29 and 2026-12-30;
+plan [v2-swap-watchers](v2-swap-watchers.md), decisions 16 to 18, which hold for v1 and v2 jobs alike):
+
+- **The shorter pause ends at the maker payment's lock time.** Today a job keeps the shorter pause from the
+  refund deadline until its end. From the maker payment's lock time on it pauses at the search interval with the
+  spread.
+- **Long waits back off.** From then on each further round that changes nothing doubles the pause, up to one
+  hour with the spread, but only while no spend of either payment is seen that is not yet final. A round that
+  finds a change goes back to the interval.
+- **An unclear look from the refund deadline on.** From the refund deadline on, an unclear look at the taker
+  payment no longer holds the refund of the taker payment. Each such refund needs, in the same round, a clear
+  look that found the maker payment not claimed, or refunded. For that look one host's answer is taken when the
+  other is silent; that is a deliberate exception to the agreement of two hosts (ch.51 R100), and the PR records
+  it in a CRD status note. Between two attempts the watcher changes the pair of hosts it asks, and leaves out a
+  host that disagreed or was silent in the attempt before.
+
+Progress note of 2026-12-30: PR #772 builds the first two follow-ups (CRD ch.09 §9.10B, status note of
+2026-12-30). Before the maker payment's lock time, the read of the secret of the maker's claim and the wait for a
+claim of the maker payment to be final now keep the shorter pause and a look at each deadline too. The third
+follow-up is not built yet.
+
 Later follow-ups go into this step as separate PRs when they are decided, for example an indication in
 `watcher::jobs` of whether the job store is open. Resending the taker's payment is not decided and not part of
 this plan.
@@ -278,7 +320,14 @@ Reloaded-original, shaped by X4 and X5. The status note in ch.09 §9.10B binds:
   2. it is never published at or after the taker lock time, because the taker could then claim the maker payment
      and also refund its own payment while the pre-signed claim, with its fixed fee, is still unconfirmed;
   3. watchers send that claim again until it is final, as in Step 1;
-- what the watcher checks before it acts, and the rule of X4;
+- that "broadcast" in rule 1 means found again on the network: the maker publishes the payload only after a read
+  has shown its claim, not after its own send alone returned. A send that failed without notice would otherwise
+  make the secret public with no claim on the chain;
+- what the watcher checks before it acts, and the rule of X4. Before a watcher sends a claim again it ties the
+  payload to the chain: the claim spends a taker payment that exists and pays the swap script built from the
+  payload's keys, hash and lock time; the payload's signer is that script's maker key; and the secret in the claim
+  hashes to the secret hash. A payload that fails one of these starts no job. Maker-side jobs count against the
+  limits of the taker jobs, and their fields have length bounds;
 - the maker's record of a watcher's action, as D9 of `v1-taker-watchers` does for the taker;
 - that reference peers see nothing new: the transactions are the maker's own.
 
@@ -318,6 +367,10 @@ answer is still needed, a Spec Reader question. It needs:
 - **Out of the first Step 7 PR:** the reward that the reference adds to a UTXO-standard or BCH taker payment when
   the maker coin is EVM (§9.10C E1.6). The UTXO side's watcher spends are templates that pay their fee from the
   output. If a later PR needs it, it is a decision of its own.
+- **Limits on the watcher's own call.** Here a watcher spends its own coins on gas, so a job must not be able
+  to waste them. The step's status note sets: a trial run of the call before it is sent; a cap on the gas price
+  and on the gas limit of one job; a gas budget per day; contracts and tokens from the coins file only; a reward
+  that covers the gas; and the spread between watchers, since only one of several watchers can earn one reward.
 - **A lab row** between two Reloaded nodes, and one with a reference counterparty that shows the swap keeps the
   plain form and completes.
 

@@ -692,6 +692,14 @@ backend refused for its fee (item 4).
 > another form than hex, is quoted as it answered, and so is an answer of
 > the light-wallet server of a shielded coin.
 
+> **Pointer (2026-12-30, Reloaded-original, clean side).** The same
+> save-first order holds for the taker funding and the maker payment of a
+> version-two swap on standard UTXO coins. Their bytes are saved in a file
+> of the swap's own, not in a field of a saved record. A step that runs
+> again broadcasts them as item 3 states. See
+> [Chapter 52](52-swap-v2-state-machine.md), the status note of 2026-12-30
+> after R44. R27a is unchanged.
+
 **R28.** *Await and validate maker payment.* `STAGE-AWAIT-MAKER-PAYMENT`
 MUST repeatedly broadcast the taker fee message (R45) and wait for the
 maker payment message within the maker-payment budget (R46). Failure to
@@ -2334,6 +2342,44 @@ payment transaction. The two rows are identical.
 > secret-hash check of the spend and the extraction of R89 item 6 are
 > unchanged. This is stricter than the reference record of R89, which §51.6E
 > permits; no message and no transaction a peer validates changes.
+
+> **Status note (2026-12-30, Reloaded-original, clean side; maintainer
+> decisions of 2026-12-29 and 2026-12-30): a spend of a UTXO swap payment is
+> classified by the branch its script takes, and the secret is read by its
+> hash.** This note adds to R90 and to R100; their text stays as written. It
+> applies to the UTXO families of R90 (the standard UTXO coins, BCH, QTUM and
+> SLP) and to the transparent side of the shielded coin (chapter 39). No
+> reference input was used. It needs no Dirty Gate pass.
+>
+> - *The branch.* The input that spends the payment output pushes the redeem
+>   script last. The item just below it is the one that the script's first
+>   `OP_IF` reads. The spend took the claim branch when that item reads false
+>   as the script engine reads it: empty, or every byte zero, the last byte
+>   also allowed to be the sign byte `0x80`. It took the refund branch when
+>   that item reads true. The form of the push does not matter: an opcode that
+>   pushes a small number, a direct push and the longer push opcodes are all
+>   read by the value they push.
+> - *Always an answer.* A spend that a search found, and under R100 one that
+>   the reads agree on, is therefore always a claim or a refund. There is no
+>   third answer and no error for it. Only an input script that cannot be read
+>   as a sequence of at least two pushes is classified by its content: a claim
+>   when one of the pushes that can be read is a 32-byte preimage of the
+>   swap's secret hash under the comparison of R72A, otherwise a refund. A
+>   reader that does not know the secret hash takes, in that case, the hash
+>   that the pushed redeem script commits to.
+> - *The secret.* The secret of a claim is the 32-byte push whose hash matches
+>   the swap's secret hash under the comparison of R72A, at any position of
+>   the input and in any push form. A push of another length or with another
+>   hash is not the secret.
+> - *Who uses it.* The rule is shared by every reader of these spends: the
+>   taker's wait for the maker's claim (R30), the searches for a spend or a
+>   refund on both sides and in `recover_funds_of_swap`, the agreement and the
+>   self-proving claim of R100, which also requires the claim branch, and the
+>   swap watcher. The every-server look of R100 no longer counts a spend as
+>   not found because its script could not be classified.
+> - *Why.* A spend means what the script did with it, not where an item
+>   stands. Reading it as the script engine does gives every reader the answer
+>   the chain gave.
 
 ## 51.6F Reference Behavior of an EVM Token Leg: Fee Descriptors, Volume Limits, Swap-Contract Negotiation
 
@@ -6667,6 +6713,127 @@ without the read of R141, R145 excepted.
 > is added. The reference was not checked for this note. Test row T86,
 > addition of 2026-12-23.
 
+> **Status note (2026-12-29, Reloaded-original, clean side; maintainer's
+> decision of 2026-12-29).** *A refusal of the signature type is named,
+> with a hint to the coins file.* A UTXO node that refuses a transaction
+> for its signatures says so in its answer, and an Electrum server passes
+> that answer on inside its own error text, which can also hold the whole
+> transaction. Reloaded keeps no server text in what it shows, so the user
+> learned only that the send ended with an error. This note adds a fixed
+> phrase for these refusals. No existing sentence changes.
+>
+> 1. *Which answers.* The text of a node's or a server's refusal of a
+>    broadcast is matched, ignoring case, against two groups:
+>    - *the signature type:* `old-style-sig-fork-id` or
+>      `new-style-sig-fork-id`, which a node with a change of the
+>      signature hash at a height gives for a transaction signed for the
+>      other side of that height;
+>    - *a signature:* `mandatory-script-verify-flag-failed (` or
+>      `non-mandatory-script-verify-flag (` followed at once by one of
+>      the script errors of a failed signature check: "Script evaluated
+>      without error but finished with a false/empty top stack element",
+>      "Script failed an OP_CHECKSIGVERIFY operation", "Script failed an
+>      OP_CHECKMULTISIGVERIFY operation", "Signature must be zero for
+>      failed CHECK(MULTI)SIG operation", "Signature hash type missing or
+>      not understood", "Signature must use SIGHASH_FORKID" or "Illegal
+>      use of SIGHASH_FORKID".
+>
+>    The texts are those of the node software of the Bitcoin family as
+>    Rincoin 1.2.x has them; the last two are those of a node that
+>    requires a fork identifier in the signature hash. Any other refusal
+>    keeps the text it has now.
+> 2. *The phrases.* `<TICKER>` is the coin that sent the transaction.
+>    - the signature type: "the node refused the signature type of the
+>      transaction; check fork_id and signature_version of <TICKER> in
+>      the coins file";
+>    - a signature: "the node refused a signature of the transaction; if
+>      <TICKER> needs another signature type, check fork_id and
+>      signature_version of <TICKER> in the coins file".
+>
+>    A phrase holds no other part of the refusal: no text of a node or a
+>    server, no address and no transaction.
+> 3. *Where.* For every send of a legacy swap that broadcasts a
+>    transaction the swap signed: the two payments, the taker fee, both
+>    claims and both refunds, followed (R140) or not.
+>    - The stored text of the step's failure event gets the phrase, before
+>      the send's error that it holds now. The taker's claim writes no
+>      such event (R145); the text of its entry in the record file (R118)
+>      gets the phrase in the same way.
+>    - The answer of `recover_funds_of_swap` that names the last error of
+>      the claim's tries (ch.38 R38.6.6o, item 10) gives the phrase as
+>      that error, in the place of "the send ended with an error after
+>      the claim was signed" or "the send of the claim ended with an
+>      error". When the error also holds a refusal for the fee, for
+>      example a send whose retry at the node's minimum fee was then
+>      refused for its signatures, the phrase comes first and the kind
+>      for the fee follows it: the user learns first what to change
+>      before the next try (the maintainer's decision of 2026-12-29). Any
+>      other answer of it that gives the kind of a send's error gives the
+>      phrase in the same way.
+>    - One line at the error level for each refused broadcast, with the
+>      swap, the role, the coin, the step and the phrase.
+>
+>    A broadcast again of a transaction already sent once, and the fee
+>    raise of a claim that was already sent, are not covered by this
+>    note.
+> 4. *Kept as it was.* The refusal is still a refusal of every asked node
+>    where it is one, so R142 item 3 and the tries of R145 and ch.38 go on
+>    as before. The phrase changes no event type and no stage, and no
+>    message between the two nodes.
+>
+> The reference was not checked for this note. Test row T91.
+
+> **Status note (2026-12-30, Reloaded-original, clean side).** *The
+> signature refusal of a broadcast again and of a fee raise.* The note of
+> 2026-12-29 above left out two kinds of broadcast. This note adds them,
+> with the same two groups (its item 1) and the same two phrases (its
+> item 2). No existing sentence changes, except R138 item 3 as item 1
+> below says.
+>
+> 1. *A broadcast again of the same bytes.* The broadcasts of R138 in the
+>    claim stage of both roles, and the broadcast of the recorded claim in
+>    the recovery of a finished swap, that the servers refuse with a
+>    refusal of one of the two groups write one line at the error level
+>    with the swap, the role, the coin, the step "claim broadcast" and the
+>    phrase. Apart from that line the outcome still changes nothing: R138
+>    item 3 otherwise stays as it is, the debug line stays, and no event,
+>    no entry of the record file and no try changes.
+> 2. *A fee raise.* When the servers refuse a replacement of the claim at
+>    a raised fee (plan `legacy-claim-finality-and-fee-raise`, part 4)
+>    with a refusal of one of the two groups, the answer of the coin says
+>    so, with the group and with no text of a server, and the swap writes
+>    one line at the error level as in item 1, with the step "claim fee
+>    raise". The raise then goes on as after any other answer that did
+>    not take the replacement: nothing was sent, and the next attempt
+>    comes at its time. When the first replacement of an attempt was
+>    refused for its fee and the one at the minimum the refusal named is
+>    refused for its signatures, the line is written as well, and the
+>    floor that the first refusal set stays for the next attempt. This
+>    holds for a refusal that gives no other reason. A text that also
+>    holds one of the other answers of a replacement (a refusal for the
+>    fee, a pending claim that cannot be replaced, an input that is
+>    missing or spent, or a node that holds the replacement already)
+>    keeps that answer as before and writes no line; after a refusal for
+>    the fee, the replacement at the minimum it named follows as before.
+> 3. *How often.* In one run of the claim stage the line of a step is
+>    written at the first such refusal only; the later ones of that step
+>    give the debug lines they give now. A restart starts a new run. The
+>    broadcasts of these steps come every few minutes until the claim is
+>    in, so one line per refusal would repeat the same advice for hours.
+>    The broadcast of the recorded claim in a recovery writes its line at
+>    each call that is refused so (the maintainer's decision of
+>    2026-12-30).
+> 4. *The answer of `recover_funds_of_swap`.* When the text of a claim's
+>    failure holds a refusal for the fee, a refusal of one of the two
+>    groups and the marker of an undetermined answer, the kind for the
+>    fee wins over the kind of an undetermined answer, as it does without
+>    the refusal of the signatures, and the phrase comes first in it, as
+>    item 3 of the note above says. No order of that answer changes.
+>
+> A send of a claim after one was mined and failed (R130), and a new claim
+> at another nonce after a fee raise, are not covered by this note. The
+> reference was not checked for this note. Test row T92.
+
 ## 51.7 Bound Message Contract
 
 **R41.** *Six message kinds, one envelope.* The legacy swap message
@@ -10820,3 +10987,15 @@ reference rows alike.
   copied; the names given are persisted event, member and payload-form
   names and public RPC and error-type names. No sentence of the chapter
   is changed.
+- *Clean-side addition of 2026-12-30 (PR #768):* the status note at the end of
+  §51.6E on the classification of a spend of a UTXO swap payment by the branch
+  its script takes, and on the secret read by its hash. It is
+  Reloaded-original, records the maintainer's decisions of 2026-12-29 and
+  2026-12-30, rests only on this repository's own script and swap code and the
+  cleared text of R30, R72A, R90 and R100, takes no reference input and no
+  forbidden-class input, and changes no sentence of the chapter.
+- *Reloaded-original addition (2026-12-30): the pointer at the end of the
+  notes to R27a on the version-two sends saved first.* Written from this
+  repository's own code and chapter 52. The forbidden corpus was not
+  consulted, and it needs no Dirty Gate pass. No cleared sentence was
+  edited.
