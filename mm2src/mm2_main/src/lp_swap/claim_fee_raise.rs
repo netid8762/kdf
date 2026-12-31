@@ -1,10 +1,10 @@
 //! The raise of the fee of a pending legacy claim (plan `legacy-claim-finality-and-fee-raise`, parts 3 and 4).
 //!
 //! On a coin whose [`coins::SwapOps::raises_pending_claim_fee`] answers `true` (the EVM coins and the tokens with their
-//! own cap, and the UTXO coins with `claim_replaceable`), the maker's `STAGE-CONFIRM-SPEND` and the taker's
-//! `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` replace a claim that no look shows mined with the same claim at a higher fee:
-//! signed with the same nonce on an EVM coin, spending the same payment output on a UTXO coin. Every other coin never
-//! enters this module.
+//! own cap, and, by the maintainer's decision of 2026-12-31, every standard UTXO coin but KMD and QTUM as a UTXO coin),
+//! the maker's `STAGE-CONFIRM-SPEND` and the taker's `STAGE-CONFIRM-MAKER-PAYMENT-SPEND` replace a claim that no look
+//! shows mined with the same claim at a higher fee: signed with the same nonce on an EVM coin, spending the same
+//! payment output on a UTXO coin. Every other coin never enters this module.
 //!
 //! On a UTXO coin the look also sees a claim that waits in a memory pool. A spend with the swap's secret that a look
 //! finds there is adopted as on every coin, joins the variants held, and the raise goes on: the coin answers when a
@@ -20,10 +20,11 @@
 //! sent; a look without an agreed answer sends nothing; the schedule goes on either way. Raising has no end of its own
 //! (plan `claim-care-by-chain-time`, Part A): it goes on until the care of the claim ends. Every raise also needs the
 //! claimed coin's height to be above the height at the previous raise (decision 5): a raise that is due at an unmoved
-//! height sends nothing, and the next one follows the schedule. The cap of the coin does not end it, on any coin: above
-//! the cap the coin sends one replacement at exactly the cap when that is enough for the nodes, and otherwise nothing
-//! that time ([`ClaimReplacement::AtCap`]); each later raise computes everything again, and the cap is warned about
-//! once per run.
+//! height sends nothing, and the next one follows the schedule. A replacement sent for [`RaiseAsk::BroadcastRefused`]
+//! needs no new block and keeps the previous height baseline, so the next raise may come at that same height. The cap
+//! of the coin does not end it, on any coin: above the cap the coin sends one replacement at exactly the cap when that
+//! is enough for the nodes, and otherwise nothing that time ([`ClaimReplacement::AtCap`]); each later raise computes
+//! everything again, and the cap is warned about once per run.
 //!
 //! A replacement the nodes refuse for its signatures ([`ClaimReplacement::RefusedForSignatures`]) writes one line at
 //! the error level with the step "claim fee raise", once per run, and the raise goes on as after any other answer that

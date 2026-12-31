@@ -11,6 +11,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ### Breaking changes and upgrade notes
 
+- **Every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is now replaceable, and the
+  setting `claim_replaceable` is gone.** The claim signals replaceability (BIP 125) with the lock time 0, and while it
+  is pending its fee is raised out of the claimed amount on the existing schedule, at most 10 % of the claimed value.
+  The claim that a node prepares for a swap watcher to send stays final. There is no opt-out: *a coin
+  entry that set `claim_replaceable` to `false` now gets replaceable claims too.* The key is ignored with any value,
+  with one debug line, and no longer refuses an activation. KMD and a coin of the BCH protocol type keep a final
+  claim and get no raise; shielded coins, SLP tokens and QRC20 tokens are not changed. A daemon that refuses
+  replacements, such as Rincoin Community Core or Litecoin Core without `-mempoolreplacement=1`, ends the raises of a
+  claim with one info line; after a restart the node tries once more. No coins file entry needs a change. Detail: PR
+  #797; plan `legacy-claim-finality-and-fee-raise`, decisions of 2026-12-31; CRD ch.51, status note of 2026-12-31 at
+  the end of §51.6M; CRD ch.37, status note of 2026-12-31 at the end of §37.5.11.
 - **Update every node before you enable swap watchers.** This version changes how a node reads the claims and
   refunds of UTXO swap payments, which swap watchers rely on. *It is strongly recommended that every node that runs
   as a watcher (`is_watcher`) or whose swaps use watchers (`use_watchers`) is updated to this version before watcher
@@ -136,6 +147,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   after a mined failure at most 600 s apart instead of hourly. A Tendermint coin answers whether a refund is
   possible by the HTLC's state and expiry height. Detail: PR #782; plan `claim-care-by-chain-time` step A1; CRD
   ch.51 §51.6M and ch.18, status notes of 2026-12-30.
+- **A version-two swap keeps caring for its claim until the chain decides, not for an hour.** In both roles the care
+  of the node's own claim no longer ends about an hour after a lock time. It ends when the claim is confirmed, when
+  the counterparty's refund of the claimed payment is confirmed, or 30 days after the swap's last lock time. Until
+  then the claim is read, and every 600 s the claimed payment is looked at and the claim's bytes are broadcast again.
+  A maker whose claim is lost to the taker's refund now refunds its own payment. A taker whose claim is lost to the
+  maker's refund ends with a failed state that says nothing of the taker is left to refund. To see that refund, a UTXO
+  maker coin gets a read of the spend of the maker payment; other coins keep a default that cannot tell, so they end
+  on the confirmed claim or after 30 days. `recover_funds_of_swap` on a swap at the 30-day end, with a UTXO claimed
+  coin, looks once at the claimed payment and broadcasts the recorded claim once, only when nothing spent the payment;
+  after the counterparty's final refund the maker makes one attempt to refund its own payment.
+  `my_swap_recovery_status` shows a swap at the 30-day end as recoverable when the claimed coin is of the protocol
+  type UTXO. `recovered_later` of a version-two maker takes a confirmed claim first. A legacy maker record that
+  stopped between the two events of a lost claim, or of used-up resends, goes on to the refund also past the 30 days.
+  Detail: PR #794; plan `claim-care-by-chain-time` step A2; CRD ch.52, status note of 2026-12-31 after R19, and ch.51
+  §51.6M, status note of 2026-12-31.
 - **A watcher helps the maker's claim confirm.** Once the maker has claimed the taker payment, a watcher sends that
   claim again, as the same bytes, at each search interval until it is confirmed at the swap's confirmation count or
   the job ends. The claim is the maker's own transaction and pays only the maker. A backend that answers that it
@@ -217,6 +243,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 #### Swaps
 
+- **Taking a swap's lock no longer fails when its holder releases it at the same moment.** When the lock file was
+  present at the first try and gone when it was read, the attempt ended with an error. It now tries once more, and
+  takes the lock or answers that another runner holds it. Detail: PR #798; CRD ch.44, status update of 2026-12-31
+  in §44.9A.4.
 - **The taker's lock-time refund of its funding now uses the timelock branch.** In a version-two swap on UTXO coins,
   the taker's refund of its funding by lock time now pushes the script data `[OP_1]`, which selects the timelock
   branch of the funding script, as the lock-time refunds of the maker payment and of the taker payment already do.
@@ -263,6 +293,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   30 seconds and broadcasts it once more after the first miss. A maker whose check fails ends the swap before it
   sends anything; a taker whose check fails goes on to refund its funding. Detail: PR #781; plan
   `v2-swap-start-path` step 1, *Added 2026-12-30*; CRD ch.52, status note of 2026-12-30 after R20.
+- **A version-two swap that cannot read a start height or a fee estimate ends with its own reason.** At the first
+  step of either side, a failed read of a coin's block height or of a fee estimate ended the swap with
+  `InternalError`. It now ends with `FailedToGetMakerCoinBlock` or `FailedToGetTakerCoinBlock`, and with
+  `FailedToGetMakerPaymentFee` or `FailedToGetTakerPaymentSpendFee` for the maker, and `FailedToGetTakerPaymentFee`
+  or `FailedToGetMakerPaymentSpendFee` for the taker. The text of the reason is the error of the read. A client
+  that matched `InternalError` for these failures reads the new reasons. Detail: PR #800; plan
+  `v2-swap-start-path` step 2; CRD ch.52, status note of 2026-12-31 after R12.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
   taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
@@ -295,15 +332,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   its memory pool, with its code for an unknown transaction and an HTTP error status. The node read that answer as
   unreadable, so after the first raise no further replacement was sent and the claim was only broadcast again. The
   answer now counts as "not held" in both forms, as the watcher already read it; any other error still sends nothing.
-  Electrum servers are not affected. No coin of the coins file sets `claim_replaceable` yet. Detail: PR #788; plan
+  Electrum servers are not affected. Detail: PR #788; plan
   `legacy-claim-finality-and-fee-raise` part 4.
-- **A daemon that takes no replacements stops the fee raises of a pending claim with one line.** On a coin with
-  `claim_replaceable`, a daemon that does not replace transactions in its memory pool refuses each replacement for
+- **A daemon that takes no replacements stops the fee raises of a pending claim with one line.** On a UTXO coin whose
+  claims are replaceable, a daemon that does not replace transactions in its memory pool refuses each replacement for
   its conflict with the pending claim. Litecoin Core does so unless `-mempoolreplacement=1` is set. The swap node read
   that refusal as the claimed output being missing or spent, so it sent one refused replacement at every raise time.
-  While the backend holds the pending claim, the refusal now counts as a claim that cannot be replaced: one info
-  line, and no more raises for that claim until the swap node restarts. Without a held claim, and with a text that
-  names a missing or spent input, the reading does not change. Detail: PR #793.
+  While the backend holds the pending claim, the refusal now counts as a claim that cannot be replaced: one info line,
+  and no more raises for that claim until the swap node restarts. Without a held claim, and with a text that names a
+  missing or spent input, the reading does not change. Detail: PR #793.
 
 #### ARRR and other shielded coins
 
@@ -376,20 +413,33 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - [`arrr-native-and-ironwood-pool`](docs/plans/arrr-native-and-ironwood-pool.md) — note of 2026-12-30: native mode and
   the Ironwood pool are unparked with raised priority; the Ironwood wallet core comes first, then native mode, both
   aimed at 0.7.0 but not at any cost; in PR #785.
-- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR #782,
-  which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy taker's new
-  claim after a mined failure comes at most 600 s apart once the counterparty can refund). The care of a swap's own
-  claim (sending it again and raising its fee) ends only when the claim or the counterparty's refund is confirmed, for
-  legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock time and stay recoverable.
-  The version-two searches for a claim read on instead of ending after an hour. One back-off rule covers party waits;
-  their pauses do not grow while a claim races a refund. Tendermint gets a refund gate by the HTLC's state and expiry
-  height, and its taker's search for the secret ends only on a final refund. A claim fee is raised only after a new
-  block. The stale-tip warning is added to every wait that depends on a chain's time. No order is announced, matched or
-  started on a coin whose chain shows no new block for too long, with a measured block time per family.
+- [`claim-care-by-chain-time`](docs/plans/claim-care-by-chain-time.md) — new, planning, in PR #762; step A1 in PR
+  #782, which adds decisions 15 and 16 (the legacy maker's end after its resends are used up stays, and a legacy
+  taker's new claim after a mined failure comes at most 600 s apart once the counterparty can refund); step A2 in PR
+  #794, which adds decisions 17 and 18 (the version-two taker's read of the maker's refund, for UTXO coins, and the
+  manual recovery of a version-two swap at the 30-day end) and a known limit of the follow-up of a recovered claim.
+  The care of a swap's own claim (sending it again and raising its fee) ends only when the claim or the counterparty's
+  refund is confirmed, for legacy and version-two swaps. A party's long waits end 30 days after the swap's last lock
+  time and stay recoverable. The version-two searches for a claim read on instead of ending after an hour. One
+  back-off rule covers party waits; their pauses do not grow while a claim races a refund. Tendermint gets a refund
+  gate by the HTLC's state and expiry height, and its taker's search for the secret ends only on a final refund. A
+  claim fee is raised only after a new block. The stale-tip warning is added to every wait that depends on a chain's
+  time. No order is announced, matched or started on a coin whose chain shows no new block for too long, with a
+  measured block time per family.
 - [`evm-call-grouping-and-caching`](docs/plans/evm-call-grouping-and-caching.md) — in progress: Stage 0 (request
   counters and the bot-loop test) in PR #727; Stage 1 items 1 to 6 (cached balance and allowance reads, the wider fee
   reuse) and the order loop's part of item 9 in PR #750. The balance watch of a whole platform with one grouped call
   moves to the Multicall step.
+- [`legacy-claim-finality-and-fee-raise`](docs/plans/legacy-claim-finality-and-fee-raise.md) — decisions of
+  2026-12-31: every legacy-swap claim that the node sends itself on a standard UTXO coin or QTUM is replaceable, with
+  no setting; KMD and the BCH protocol type stay final, and KMD follows later after a regtest check; in PR #797.
+- [`shielded-broadcast-watch`](docs/plans/shielded-broadcast-watch.md) — new, planning: every own shielded
+  transaction in light mode goes to two servers at once. The node checks with the other servers that they have it,
+  adds one more server if none does after 60 s, and sends it to every server every 5 blocks until it is mined or
+  expired. The answering server is named in the log, and withdrawals are kept in the own-send record so that a
+  restart resumes the watch. The privacy cost: today one server can link the node's IP address to each of its
+  shielded transactions, and with this change every admitted server can, through the sends and the lookups. A
+  system-wide VPN or Tor hides the address (section "Privacy" of the plan); in PR #796.
 - [`solana-support`](docs/plans/solana-support.md) — SOL and SPL swaps planned for 0.7.0, built and tested on devnet;
   mainnet swaps stay off while no mainnet swap program is deployed; steps S6c, S6b (Token-2022), S11c, S11d and
   S11f, in PR #723.
@@ -453,7 +503,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   of this project (section 3 item 10, the key `swap_v2_1`); in PR #758. Status note: step 2, the EVM start, and
   the EVM family are deferred until new version-two contracts exist, after 0.7.0; no start in the browser build; in
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
-  and the check that they are seen on the network, in PR #781.
+  and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
+  #800.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
@@ -502,7 +553,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
   maintainer's decisions of 2026-12-30).
 
-## [0.6.2-beta.1] — unreleased
+## [0.6.2-beta.1] — 2026-12-30
+
+### Changed
+
+#### Swaps
+
+- **When a node refuses a swap transaction for its signature type, the swap now says so and points to the coins
+  file.** A node can refuse a payment, the taker fee, a claim or a refund because the transaction is signed for the
+  wrong type, for example when a coin's entry lacks its signature settings. The stored error of the step, the answer
+  of `recover_funds_of_swap` about a claim that is still being tried, and one line at the error level now name the
+  refusal and ask to check `fork_id` and `signature_version` of the coin in the coins file; when the fee of a claim
+  was refused as well, this reason comes first. The phrase and the line hold no text of the server, no address and
+  no transaction. The tries and the events of the swap are unchanged. Detail: PR #779, the change of PR #765 for this
+  version; CRD ch.51 §51.6M, status note of 2026-12-29.
 
 ### Fixed
 
@@ -8246,7 +8310,8 @@ Tag `v0.2.0-beta.1` (2026-08-05) was cut on `staging` from the development line 
 2026-11-08; until then its entries were listed under 0.3.0-alpha.1. The correction of its KMD fee
 entry is in the 0.3.0-alpha.1 section (the entry marked "Superseded (issue #11)").
 
-[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...HEAD
+[Unreleased]: https://github.com/kdf-reloaded/kdf/compare/v0.6.2-beta.1...HEAD
+[0.6.2-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.1-beta.1...v0.6.2-beta.1
 [0.6.1-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.6.0-beta.1...v0.6.1-beta.1
 [0.6.0-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.3-beta.1...v0.6.0-beta.1
 [0.5.3-beta.1]: https://github.com/kdf-reloaded/kdf/compare/v0.5.2-beta.1...v0.5.3-beta.1
