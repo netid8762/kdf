@@ -186,6 +186,7 @@ pub(crate) fn utxo_coin_fields_for_test(
             requires_notarization: false.into(),
             overwintered: true,
             segwit: true,
+            taproot_send: false,
             tx_version: 4,
             default_address_format: UtxoAddressFormat::Standard,
             asset_chain: true,
@@ -6540,7 +6541,8 @@ mod swap_v2_maker_tests {
 // ─── V2 taker-funding trait wiring tests (chapter 15 §15.5 IMPL block 2B) ──
 mod swap_v2_taker_funding_tests {
     use crate::utxo::swap_proto_v2_scripts::taker_funding_script;
-    use crate::utxo::utxo_common::{classify_funding_spend_script_sig, extract_secret_v2, FundingSpendBranchTag};
+    use crate::utxo::utxo_common::{classify_funding_spend_script_sig, extract_secret_v2,
+                                   taker_funding_timelock_refund_script_data, FundingSpendBranchTag};
     use crate::utxo::UtxoTx;
     use crate::SwapTxTypeWithSecretHash;
     use chain::{TransactionInput, TransactionOutput};
@@ -6573,16 +6575,18 @@ mod swap_v2_taker_funding_tests {
         );
     }
 
-    /// §15.5.3 script_data must be `[OP_1, OP_0]` so the funding script's
-    /// outer-IF (timelock) branch is selected.
+    /// §15.5.3 (R18, the status note of 2026-12-30 after it): the script data of the refund by lock time is
+    /// `[OP_1]`. The outer `OP_IF` of the funding script reads the last push of the script data, and its true arm
+    /// is the timelock branch.
     #[test]
     fn should_select_timelock_branch_for_refund_taker_funding_timelock_script_data() {
-        let script_data: Script = Builder::default()
-            .push_opcode(Opcode::OP_1)
-            .push_opcode(Opcode::OP_0)
-            .into_script();
+        let script_data = taker_funding_timelock_refund_script_data();
         let ops: Vec<Opcode> = script_data.iter().filter_map(|i| i.ok()).map(|i| i.opcode).collect();
-        assert_eq!(ops, vec![Opcode::OP_1, Opcode::OP_0]);
+        assert_eq!(ops, vec![Opcode::OP_1]);
+        assert_eq!(
+            script_data.to_bytes(),
+            Builder::default().push_opcode(Opcode::OP_1).into_bytes()
+        );
     }
 
     /// §15.5.4 script_data must be `[push taker_secret, OP_0, OP_0]` so the
@@ -6630,8 +6634,20 @@ mod swap_v2_taker_funding_tests {
         assert_eq!(recovered, secret);
     }
 
-    /// §15.5.5: classifier helper must identify a script_sig whose instruction
-    /// at index 1 is `OP_1` as the timelock-refund branch.
+    /// A spend whose only input has the input script `script_sig`.
+    fn spend_with(script_sig: &Script) -> UtxoTx {
+        let mut tx = UtxoTx::default();
+        tx.inputs.push(TransactionInput {
+            script_sig: script_sig.to_bytes(),
+            ..Default::default()
+        });
+        tx
+    }
+
+    /// §15.5.5: classifier helper must identify a script_sig whose outer
+    /// `OP_IF` item, the push just below the redeem script, is `OP_1` as the
+    /// timelock-refund branch (CRD ch.15, the status note of 2026-12-30 at
+    /// the end of §15.5).
     #[test]
     fn should_classify_funding_spend_with_op1_flag_as_timelock_refund() {
         let fake_sig = vec![0x42u8; 72];
@@ -6639,14 +6655,34 @@ mod swap_v2_taker_funding_tests {
         let script_sig: Script = Builder::default()
             .push_data(&fake_sig)
             .push_opcode(Opcode::OP_1)
-            .push_opcode(Opcode::OP_0)
             .push_data(&fake_redeem)
             .into_script();
-        let tag = classify_funding_spend_script_sig(&script_sig.to_bytes());
+        let tag = classify_funding_spend_script_sig(
+            &script_sig.to_bytes(),
+            &spend_with(&script_sig),
+            dhash160(&[0x55u8; 32]).as_slice(),
+        );
         assert_eq!(tag, FundingSpendBranchTag::Timelock);
     }
 
-    /// Companion sanity check: a 32-byte raw push at index 1 → Secret branch.
+    /// §15.5.5 with R18's status note of 2026-12-30: the input script the refund by lock time now carries,
+    /// `[taker_sig, OP_1, redeem_script]`, reads as the refund by lock time when the reader is given the spend that
+    /// carries it and the secret hash of that funding.
+    #[test]
+    fn should_classify_funding_refund_by_lock_time_in_its_one_flag_form_as_timelock_refund() {
+        let redeem = taker_funding_script(LOCKTIME, &TAKER_SECRET_HASH, &taker_pub(), &maker_pub()).unwrap();
+        let mut script_sig = Builder::default().push_data(&[0x42u8; 72]).into_bytes();
+        script_sig.extend_from_slice(&taker_funding_timelock_refund_script_data());
+        script_sig.extend_from_slice(&Builder::default().push_data(&redeem).into_bytes());
+        let script = Script::from(script_sig.clone());
+        let ops: Vec<Opcode> = script.iter().map(|i| i.unwrap().opcode).collect();
+        assert_eq!(ops, vec![Opcode::OP_PUSHBYTES_72, Opcode::OP_1, Opcode::OP_PUSHDATA1]);
+        let tag = classify_funding_spend_script_sig(&script_sig, &spend_with(&script), &TAKER_SECRET_HASH);
+        assert_eq!(tag, FundingSpendBranchTag::Timelock);
+    }
+
+    /// Companion sanity check: both branch items false and a 32-byte push of
+    /// the secret → Secret branch with that secret.
     #[test]
     fn should_classify_funding_spend_with_32byte_push_as_secret_refund() {
         let fake_sig = vec![0x42u8; 72];
@@ -6659,8 +6695,598 @@ mod swap_v2_taker_funding_tests {
             .push_opcode(Opcode::OP_0)
             .push_data(&fake_redeem)
             .into_script();
-        let tag = classify_funding_spend_script_sig(&script_sig.to_bytes());
-        assert_eq!(tag, FundingSpendBranchTag::Secret(secret));
+        let tag = classify_funding_spend_script_sig(
+            &script_sig.to_bytes(),
+            &spend_with(&script_sig),
+            dhash160(&secret).as_slice(),
+        );
+        assert_eq!(tag, FundingSpendBranchTag::Secret(Some(secret)));
+    }
+}
+
+// ─── V2 spend readers by the branches the scripts take (CRD ch.15, the status note of 2026-12-30 at the end of
+// §15.5) ─────
+mod x5_v2_spend_reader_tests {
+    use crate::utxo::swap_proto_v2_scripts::taker_funding_script;
+    use crate::utxo::utxo_common::{classify_funding_spend_script_sig, extract_secret_v2, FundingSpendBranchTag};
+    use crate::utxo::UtxoTx;
+    use chain::TransactionInput;
+    use kdf_crypto::{dhash160, sha256};
+    use keys::Public;
+    use script::{Builder, Opcode};
+
+    const LOCKTIME: u32 = 0x6800_0000;
+    const SECRET: [u8; 32] = [0x5a; 32];
+    const OTHER: [u8; 32] = [0x99; 32];
+    const NOT_FOUND: &str = "Secret not found in spend transaction";
+
+    fn pub_from_hex(hex_str: &str) -> Public { Public::from_slice(&hex::decode(hex_str).unwrap()).unwrap() }
+
+    /// The secret hash of `SECRET` in both widths: 20 bytes (algorithm code 1) and 32 bytes (code 2).
+    fn hashes() -> [Vec<u8>; 2] {
+        [
+            dhash160(&SECRET).as_slice().to_vec(),
+            sha256(&SECRET).as_slice().to_vec(),
+        ]
+    }
+
+    /// The pushed redeem script of the funding for `secret_hash`.
+    fn redeem(secret_hash: &[u8]) -> Vec<u8> {
+        let taker = pub_from_hex("02031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3");
+        let maker = pub_from_hex("03f8f8d75dbbbd3f7e1eedf7b2c3b2a5b59ed46e22b8eef0e2ef62e0c1aab9a3a3");
+        let script = taker_funding_script(LOCKTIME, secret_hash, &taker, &maker).unwrap();
+        push(&script.to_bytes())
+    }
+
+    /// An item in its smallest direct form (`OP_0` for an empty item).
+    fn push(data: &[u8]) -> Vec<u8> { Builder::default().push_data(data).into_bytes().to_vec() }
+    /// An item in the `OP_PUSHDATA1` form.
+    fn pushdata1(data: &[u8]) -> Vec<u8> { [&[Opcode::OP_PUSHDATA1 as u8, data.len() as u8][..], data].concat() }
+    fn op(opcode: Opcode) -> Vec<u8> { vec![opcode as u8] }
+    fn sig() -> Vec<u8> { push(&[0x42; 72]) }
+    fn other_sig() -> Vec<u8> { push(&[0x43; 71]) }
+
+    /// Items that read false, each in another push form: `OP_0`, an empty `OP_PUSHDATA1` push, a zero byte, the
+    /// negative zero `0x80` and the non-minimal false `0x00 0x80`.
+    fn falses() -> Vec<Vec<u8>> {
+        vec![
+            op(Opcode::OP_0),
+            pushdata1(&[]),
+            push(&[0]),
+            push(&[0x80]),
+            push(&[0, 0x80]),
+        ]
+    }
+
+    /// Items that read true, each in another push form: `OP_1`, a `0x01` push, a `0x02` push, `OP_2`, `OP_16`,
+    /// `OP_1NEGATE`, `0x80 0x00` (the sign byte not last) and `0x00 0x01`.
+    fn trues() -> Vec<Vec<u8>> {
+        vec![
+            op(Opcode::OP_1),
+            push(&[1]),
+            push(&[2]),
+            op(Opcode::OP_2),
+            op(Opcode::OP_16),
+            op(Opcode::OP_1NEGATE),
+            push(&[0x80, 0]),
+            push(&[0, 1]),
+        ]
+    }
+
+    /// A spend whose inputs have the input scripts `scripts`, each the concatenation of its encoded items.
+    fn spend(scripts: &[Vec<Vec<u8>>]) -> UtxoTx {
+        let mut tx = UtxoTx::default();
+        for items in scripts {
+            tx.inputs.push(TransactionInput {
+                script_sig: items.concat().into(),
+                ..Default::default()
+            });
+        }
+        tx
+    }
+
+    /// The branch of the funding spend `tx`, read at its input 0.
+    fn branch(tx: &UtxoTx, secret_hash: &[u8]) -> FundingSpendBranchTag {
+        classify_funding_spend_script_sig(&tx.inputs[0].script_sig, tx, secret_hash)
+    }
+
+    /// t1: each funding branch in the form this project and the reference build gives the tag it gave before: the
+    /// refund by lock time `[sig, OP_1, redeem]`, the move into the taker payment
+    /// `[maker sig, taker sig, OP_1, OP_0, redeem]` (R23) and the refund with the secret
+    /// `[sig, secret, OP_0, OP_0, redeem]` (R19).
+    #[test]
+    fn x5_t1_each_funding_branch_in_the_usual_form_keeps_its_tag() {
+        for hash in hashes() {
+            let timelock = spend(&[vec![sig(), op(Opcode::OP_1), redeem(&hash)]]);
+            assert_eq!(branch(&timelock, &hash), FundingSpendBranchTag::Timelock);
+
+            let cooperative = spend(&[vec![
+                other_sig(),
+                sig(),
+                op(Opcode::OP_1),
+                op(Opcode::OP_0),
+                redeem(&hash),
+            ]]);
+            assert_eq!(branch(&cooperative, &hash), FundingSpendBranchTag::Cooperative);
+
+            let secret = spend(&[vec![
+                sig(),
+                push(&SECRET),
+                op(Opcode::OP_0),
+                op(Opcode::OP_0),
+                redeem(&hash),
+            ]]);
+            assert_eq!(branch(&secret, &hash), FundingSpendBranchTag::Secret(Some(SECRET)));
+        }
+    }
+
+    /// The input script of the funding's refund by lock time as `refund_taker_funding_timelock` built it before
+    /// R18's status note of 2026-12-30 (R18, script data `[OP_1, OP_0]`): the outer `OP_IF` reads the `OP_0` just
+    /// below the redeem script and the nested one the `OP_1` below that, so the script engine runs the move into
+    /// the taker payment, and the spend is read as that branch.
+    // That builder now pushes `[OP_1]`; the test is kept as a reading test of the older form.
+    #[test]
+    fn x5_t1_the_r18_script_data_reads_as_the_move_into_the_taker_payment() {
+        for hash in hashes() {
+            let r18 = spend(&[vec![sig(), op(Opcode::OP_1), op(Opcode::OP_0), redeem(&hash)]]);
+            assert_eq!(branch(&r18, &hash), FundingSpendBranchTag::Cooperative);
+        }
+    }
+
+    /// t2: the branch items in other push forms give the branch the script engine takes.
+    #[test]
+    fn x5_t2_each_funding_branch_with_other_push_forms_of_its_items() {
+        let hash = &hashes()[0];
+        for (i, t) in trues().into_iter().enumerate() {
+            let timelock = spend(&[vec![sig(), t.clone(), redeem(hash)]]);
+            assert_eq!(
+                branch(&timelock, hash),
+                FundingSpendBranchTag::Timelock,
+                "true form {i}"
+            );
+            for (j, f) in falses().into_iter().enumerate() {
+                // An outer true decides whatever lies below it.
+                let timelock = spend(&[vec![sig(), f.clone(), t.clone(), redeem(hash)]]);
+                assert_eq!(
+                    branch(&timelock, hash),
+                    FundingSpendBranchTag::Timelock,
+                    "timelock case: true form {i}, false form {j}"
+                );
+
+                let cooperative = spend(&[vec![other_sig(), sig(), t.clone(), f.clone(), redeem(hash)]]);
+                assert_eq!(
+                    branch(&cooperative, hash),
+                    FundingSpendBranchTag::Cooperative,
+                    "cooperative case: true form {i}, false form {j}"
+                );
+            }
+        }
+        for (i, inner) in falses().into_iter().enumerate() {
+            for (j, outer) in falses().into_iter().enumerate() {
+                let secret = spend(&[vec![sig(), push(&SECRET), inner.clone(), outer.clone(), redeem(hash)]]);
+                assert_eq!(
+                    branch(&secret, hash),
+                    FundingSpendBranchTag::Secret(Some(SECRET)),
+                    "secret case: inner false form {i}, outer false form {j}"
+                );
+            }
+        }
+    }
+
+    /// t3: the secret of a refund with the secret is found where it is not right after the signature, in an
+    /// `OP_PUSHDATA1` push, or in another input, and it is checked against the hash.
+    #[test]
+    fn x5_t3_the_secret_of_the_refund_is_found_anywhere_and_checked() {
+        for hash in hashes() {
+            let falses = [op(Opcode::OP_0), op(Opcode::OP_0)];
+            let not_after_the_signature = spend(&[vec![
+                push(&SECRET),
+                push(&OTHER),
+                sig(),
+                falses[0].clone(),
+                falses[1].clone(),
+                redeem(&hash),
+            ]]);
+            assert_eq!(
+                branch(&not_after_the_signature, &hash),
+                FundingSpendBranchTag::Secret(Some(SECRET))
+            );
+
+            let after_another_32_byte_push = spend(&[vec![
+                sig(),
+                push(&OTHER),
+                push(&SECRET),
+                falses[0].clone(),
+                falses[1].clone(),
+                redeem(&hash),
+            ]]);
+            assert_eq!(
+                branch(&after_another_32_byte_push, &hash),
+                FundingSpendBranchTag::Secret(Some(SECRET))
+            );
+
+            let in_pushdata1 = spend(&[vec![
+                sig(),
+                pushdata1(&SECRET),
+                falses[0].clone(),
+                falses[1].clone(),
+                redeem(&hash),
+            ]]);
+            assert_eq!(
+                branch(&in_pushdata1, &hash),
+                FundingSpendBranchTag::Secret(Some(SECRET))
+            );
+
+            let in_another_input = spend(&[
+                vec![sig(), push(&OTHER), falses[0].clone(), falses[1].clone(), redeem(&hash)],
+                vec![sig(), push(&SECRET)],
+            ]);
+            assert_eq!(
+                branch(&in_another_input, &hash),
+                FundingSpendBranchTag::Secret(Some(SECRET))
+            );
+        }
+    }
+
+    /// t4: a refund with the secret whose pushes do not match the secret hash is that branch with no secret, also
+    /// for a secret hash of a wrong width.
+    #[test]
+    fn x5_t4_a_secret_branch_without_a_matching_push_has_no_secret() {
+        for hash in hashes() {
+            let other = spend(&[vec![
+                sig(),
+                push(&OTHER),
+                op(Opcode::OP_0),
+                op(Opcode::OP_0),
+                redeem(&hash),
+            ]]);
+            assert_eq!(branch(&other, &hash), FundingSpendBranchTag::Secret(None));
+
+            let without_a_secret = spend(&[vec![sig(), op(Opcode::OP_0), op(Opcode::OP_0), redeem(&hash)]]);
+            assert_eq!(branch(&without_a_secret, &hash), FundingSpendBranchTag::Secret(None));
+        }
+        let hash = &hashes()[0];
+        let secret = spend(&[vec![
+            sig(),
+            push(&SECRET),
+            op(Opcode::OP_0),
+            op(Opcode::OP_0),
+            redeem(hash),
+        ]]);
+        assert_eq!(branch(&secret, &hash[..19]), FundingSpendBranchTag::Secret(None));
+    }
+
+    /// t5: an input script with an instruction that is not a push, a truncated push, or too few pushes for the
+    /// branch items it needs is read by the secret: the refund with the secret when a push matches, otherwise the
+    /// move into the taker payment.
+    #[test]
+    fn x5_t5_a_script_that_does_not_read_as_pushes_falls_back_to_the_secret() {
+        for hash in hashes() {
+            let not_a_push = op(Opcode::OP_DUP);
+            // A push that claims 75 bytes and holds one.
+            let truncated = vec![Opcode::OP_PUSHBYTES_75 as u8, 0x01];
+            let with_secret = [
+                vec![
+                    sig(),
+                    push(&SECRET),
+                    op(Opcode::OP_0),
+                    not_a_push.clone(),
+                    redeem(&hash),
+                ],
+                vec![
+                    sig(),
+                    op(Opcode::OP_1),
+                    push(&SECRET),
+                    not_a_push.clone(),
+                    redeem(&hash),
+                ],
+                vec![sig(), push(&SECRET), op(Opcode::OP_1), truncated.clone()],
+                // Fewer pushes than the outer item and the redeem script.
+                vec![push(&SECRET)],
+            ];
+            for (i, items) in with_secret.into_iter().enumerate() {
+                assert_eq!(
+                    branch(&spend(&[items]), &hash),
+                    FundingSpendBranchTag::Secret(Some(SECRET)),
+                    "with_secret case {i}"
+                );
+            }
+            // An outer false with no inner item, and the secret in another input.
+            let too_few = spend(&[vec![op(Opcode::OP_0), redeem(&hash)], vec![push(&SECRET)]]);
+            assert_eq!(branch(&too_few, &hash), FundingSpendBranchTag::Secret(Some(SECRET)));
+
+            let without_secret = [
+                vec![sig(), push(&OTHER), op(Opcode::OP_0), not_a_push.clone(), redeem(&hash)],
+                vec![sig(), op(Opcode::OP_1), not_a_push.clone(), redeem(&hash)],
+                vec![sig(), op(Opcode::OP_1), truncated.clone()],
+                vec![op(Opcode::OP_0), redeem(&hash)],
+                vec![redeem(&hash)],
+                vec![],
+            ];
+            for (i, items) in without_secret.into_iter().enumerate() {
+                assert_eq!(
+                    branch(&spend(&[items]), &hash),
+                    FundingSpendBranchTag::Cooperative,
+                    "without_secret case {i}"
+                );
+            }
+        }
+    }
+
+    /// t6: `extract_secret_v2` finds the secret in input 1 and in an `OP_PUSHDATA1` push, ignores a 32-byte push
+    /// whose hash does not match, and keeps the width error.
+    #[test]
+    fn x5_t6_extract_secret_v2_reads_every_input_and_every_push_form() {
+        for hash in hashes() {
+            let in_input_1 = spend(&[vec![sig(), push(&OTHER), op(Opcode::OP_0), redeem(&hash)], vec![
+                sig(),
+                push(&SECRET),
+            ]]);
+            assert_eq!(extract_secret_v2(&hash, &in_input_1), Ok(SECRET));
+
+            let in_pushdata1 = spend(&[vec![sig(), pushdata1(&SECRET), op(Opcode::OP_0), redeem(&hash)]]);
+            assert_eq!(extract_secret_v2(&hash, &in_pushdata1), Ok(SECRET));
+
+            let other_first = spend(&[vec![
+                sig(),
+                push(&OTHER),
+                push(&SECRET),
+                op(Opcode::OP_0),
+                redeem(&hash),
+            ]]);
+            assert_eq!(extract_secret_v2(&hash, &other_first), Ok(SECRET));
+
+            let only_other = spend(&[vec![sig(), push(&OTHER), op(Opcode::OP_0), redeem(&hash)], vec![
+                pushdata1(&OTHER),
+            ]]);
+            assert_eq!(extract_secret_v2(&hash, &only_other), Err(NOT_FOUND.to_string()));
+
+            for width in [0, 19, 21, 31, 33] {
+                let wrong: Vec<u8> = hash.iter().copied().cycle().take(width).collect();
+                assert_eq!(
+                    extract_secret_v2(&wrong, &in_input_1),
+                    Err(format!(
+                        "extract_secret_v2: a secret hash of {width} bytes is neither 20 nor 32 bytes"
+                    ))
+                );
+            }
+        }
+    }
+}
+
+// ─── V2 spend branch selection (chapter 15 R13–R15, R18, R19, R23, R24, R28) ─────
+//
+// Pins, for every version-two spend builder, which arms of its redeem script the script engine runs, so that the
+// script data of a builder can only change together with these tests.
+mod swap_v2_branch_selection_tests {
+    use crate::utxo::swap_proto_v2_scripts::{maker_payment_script, taker_funding_script, taker_payment_script};
+    use crate::utxo::utxo_common::{build_funding_spend_cooperative_script_sig,
+                                   build_taker_payment_spend_cooperative_script_sig,
+                                   maker_payment_v2_claim_script_data, maker_payment_v2_secret_refund_script_data,
+                                   maker_payment_v2_timelock_refund_script_data, reads_true, script_pushes,
+                                   taker_funding_secret_refund_script_data, taker_funding_timelock_refund_script_data,
+                                   taker_payment_v2_timelock_refund_script_data};
+    use kdf_crypto::dhash160;
+    use keys::Public;
+    use script::{Opcode, Script};
+
+    const TAKER_PUB_HEX: &str = "02031d4256c4bc9f99ac88bf3dba21773132281f65f9bf23a59928bce08961e2f3";
+    const MAKER_PUB_HEX: &str = "03f8f8d75dbbbd3f7e1eedf7b2c3b2a5b59ed46e22b8eef0e2ef62e0c1aab9a3a3";
+    const TAKER_SECRET: [u8; 32] = [0x11; 32];
+    const MAKER_SECRET: [u8; 32] = [0x22; 32];
+    const LOCKTIME: u32 = 0x6800_0000;
+    /// A signature push of the spender, as the signer puts it below the script data.
+    const SIGNATURE: [u8; 72] = [0x42; 72];
+
+    fn taker_pub() -> Public { Public::from_slice(&hex::decode(TAKER_PUB_HEX).unwrap()).unwrap() }
+    fn maker_pub() -> Public { Public::from_slice(&hex::decode(MAKER_PUB_HEX).unwrap()).unwrap() }
+
+    fn funding_redeem() -> Script {
+        taker_funding_script(LOCKTIME, &*dhash160(&TAKER_SECRET), &taker_pub(), &maker_pub()).unwrap()
+    }
+
+    fn taker_payment_redeem() -> Script {
+        taker_payment_script(LOCKTIME, &*dhash160(&MAKER_SECRET), &taker_pub(), &maker_pub()).unwrap()
+    }
+
+    fn maker_payment_redeem() -> Script {
+        maker_payment_script(
+            LOCKTIME,
+            &*dhash160(&MAKER_SECRET),
+            &*dhash160(&TAKER_SECRET),
+            &maker_pub(),
+            &taker_pub(),
+        )
+        .unwrap()
+    }
+
+    /// The arms of `redeem` the script engine runs, as far as its `OP_IF`s decide them, when the stack below the
+    /// redeem script holds `stack` (bottom to top). Each `OP_IF` that runs reads the item on top of the stack: the
+    /// last item for the outer `OP_IF`, the one below it for a nested one. Returns the condition each such `OP_IF`
+    /// read, in order, the other opcodes of the arms that run, and the stack (bottom to top) that is left once the
+    /// `OP_IF`s have popped their items, which the arm run then works on. Only the `OP_IF` selection is modelled, so
+    /// an `OP_IF` that runs after any other opcode ran (which could have changed the stack) is an error, as is an
+    /// `OP_IF` on an empty stack.
+    fn selected_arms(stack: &[Vec<u8>], redeem: &Script) -> Result<(Vec<bool>, Vec<Opcode>, Vec<Vec<u8>>), String> {
+        let mut stack = stack.to_vec();
+        let mut arms: Vec<bool> = Vec::new();
+        let mut conditions = Vec::new();
+        let mut ran = Vec::new();
+        for instruction in redeem.iter() {
+            let instruction = instruction.map_err(|e| format!("{e:?}"))?;
+            let running = arms.iter().all(|arm| *arm);
+            match instruction.opcode {
+                Opcode::OP_IF if running => {
+                    if !ran.is_empty() {
+                        return Err("an OP_IF runs after other opcodes".to_string());
+                    }
+                    let item = stack.pop().ok_or("an OP_IF reads an empty stack")?;
+                    let condition = reads_true(&item);
+                    conditions.push(condition);
+                    arms.push(condition);
+                },
+                Opcode::OP_IF => arms.push(false),
+                Opcode::OP_ELSE => {
+                    let arm = arms.last_mut().ok_or("OP_ELSE without OP_IF")?;
+                    *arm = !*arm;
+                },
+                Opcode::OP_ENDIF => {
+                    arms.pop().ok_or("OP_ENDIF without OP_IF")?;
+                },
+                opcode if running => ran.push(opcode),
+                _ => {},
+            }
+        }
+        if !arms.is_empty() {
+            return Err("an OP_IF without OP_ENDIF".to_string());
+        }
+        Ok((conditions, ran, stack))
+    }
+
+    /// The stack the redeem script starts from for a spend that the signer assembles as the signature, the
+    /// `script_data` and the redeem script.
+    fn signed_stack(script_data: &Script) -> Vec<Vec<u8>> {
+        let mut stack = vec![SIGNATURE.to_vec()];
+        stack.extend(script_pushes(script_data).expect("the script data reads as pushes"));
+        stack
+    }
+
+    /// The stack the redeem script starts from for a complete input script, checked to end with `redeem`.
+    fn script_sig_stack(script_sig: &[u8], redeem: &Script) -> Vec<Vec<u8>> {
+        let mut pushes = script_pushes(&Script::from(script_sig.to_vec())).expect("the input script reads as pushes");
+        let last = pushes.pop().expect("the input script ends with the redeem script");
+        assert_eq!(last, redeem.to_vec(), "the input script ends with the redeem script");
+        pushes
+    }
+
+    /// Asserts the conditions read and whether the arm run is the one by lock time, and returns the stack left after
+    /// the `OP_IF`s, for the caller to compare without formatting its bytes.
+    fn assert_arms(stack: &[Vec<u8>], redeem: &Script, expected: &[bool], by_lock_time: bool) -> Vec<Vec<u8>> {
+        let (conditions, ran, left) = selected_arms(stack, redeem).unwrap();
+        assert_eq!(conditions, expected, "the OP_IF conditions read");
+        assert_eq!(
+            ran.contains(&Opcode::OP_CHECKLOCKTIMEVERIFY),
+            by_lock_time,
+            "whether the arm run is the one by lock time"
+        );
+        left
+    }
+
+    /// A signature as a cooperative builder puts it into the input script: the DER bytes, then the sighash byte.
+    fn with_sighash_byte(der: &[u8], sighash_byte: u8) -> Vec<u8> { [der, &[sighash_byte]].concat() }
+
+    /// R18 with its status note of 2026-12-30: the taker's refund of its funding by lock time runs the outer true arm.
+    #[test]
+    fn funding_refund_by_lock_time_runs_the_outer_true_arm() {
+        let stack = signed_stack(&taker_funding_timelock_refund_script_data());
+        let left = assert_arms(&stack, &funding_redeem(), &[true], true);
+        assert!(
+            left == [SIGNATURE.to_vec()],
+            "R18: the stack left after the OP_IFs is the signature alone"
+        );
+    }
+
+    /// R23: the move of the funding into the taker payment runs the outer false arm, then the nested true arm.
+    #[test]
+    fn funding_move_into_the_taker_payment_runs_the_outer_false_then_the_inner_true_arm() {
+        let redeem = funding_redeem();
+        let script_sig = build_funding_spend_cooperative_script_sig(&[0x43; 71], &[0x44; 71], 0, &redeem);
+        let stack = script_sig_stack(&script_sig, &redeem);
+        let left = assert_arms(&stack, &redeem, &[false, true], false);
+        assert!(
+            left == [with_sighash_byte(&[0x43; 71], 1), with_sighash_byte(&[0x44; 71], 1)],
+            "R23: the stack left after the OP_IFs is the maker's and then the taker's signature"
+        );
+        let (_, ran, _) = selected_arms(&stack, &redeem).unwrap();
+        assert!(
+            ran.contains(&Opcode::OP_CHECKSIGVERIFY),
+            "the arm run takes two signatures"
+        );
+        assert!(!ran.contains(&Opcode::OP_HASH160), "the arm run takes no secret");
+    }
+
+    /// R19: the taker's refund of its funding with its secret runs both false arms.
+    #[test]
+    fn funding_refund_with_the_secret_runs_both_false_arms() {
+        let stack = signed_stack(&taker_funding_secret_refund_script_data(&TAKER_SECRET));
+        let left = assert_arms(&stack, &funding_redeem(), &[false, false], false);
+        assert!(
+            left == [SIGNATURE.to_vec(), TAKER_SECRET.to_vec()],
+            "R19: the stack left after the OP_IFs is the signature and then the taker's secret"
+        );
+    }
+
+    /// R24: the taker's refund of the taker payment by lock time runs the true arm.
+    #[test]
+    fn taker_payment_refund_by_lock_time_runs_the_true_arm() {
+        let stack = signed_stack(&taker_payment_v2_timelock_refund_script_data());
+        let left = assert_arms(&stack, &taker_payment_redeem(), &[true], true);
+        assert!(
+            left == [SIGNATURE.to_vec()],
+            "R24: the stack left after the OP_IFs is the signature alone"
+        );
+    }
+
+    /// R28: the maker's claim of the taker payment runs the false arm.
+    #[test]
+    fn taker_payment_claim_runs_the_false_arm() {
+        let redeem = taker_payment_redeem();
+        let script_sig =
+            build_taker_payment_spend_cooperative_script_sig(&[0x43; 71], &[0x44; 71], &MAKER_SECRET, 1, 3, &redeem);
+        let stack = script_sig_stack(&script_sig, &redeem);
+        let left = assert_arms(&stack, &redeem, &[false], false);
+        assert!(
+            left == [
+                with_sighash_byte(&[0x43; 71], 1),
+                with_sighash_byte(&[0x44; 71], 3),
+                MAKER_SECRET.to_vec()
+            ],
+            "R28: the stack left after the OP_IFs is the maker's and the taker's signature and then the maker's secret"
+        );
+    }
+
+    /// R13: the maker's refund of its payment by lock time runs the outer true arm.
+    #[test]
+    fn maker_payment_refund_by_lock_time_runs_the_outer_true_arm() {
+        let stack = signed_stack(&maker_payment_v2_timelock_refund_script_data());
+        let left = assert_arms(&stack, &maker_payment_redeem(), &[true], true);
+        assert!(
+            left == [SIGNATURE.to_vec()],
+            "R13: the stack left after the OP_IFs is the signature alone"
+        );
+    }
+
+    /// R15: the taker's claim of the maker payment with the maker's secret runs the outer false, then the inner
+    /// true arm.
+    #[test]
+    fn maker_payment_claim_with_the_maker_secret_runs_the_outer_false_then_the_inner_true_arm() {
+        let stack = signed_stack(&maker_payment_v2_claim_script_data(&MAKER_SECRET));
+        let left = assert_arms(&stack, &maker_payment_redeem(), &[false, true], false);
+        assert!(
+            left == [SIGNATURE.to_vec(), MAKER_SECRET.to_vec()],
+            "R15: the stack left after the OP_IFs is the signature and then the maker's secret"
+        );
+    }
+
+    /// R14: the maker's refund of its payment with the taker's secret runs both false arms.
+    #[test]
+    fn maker_payment_refund_with_the_taker_secret_runs_both_false_arms() {
+        let stack = signed_stack(&maker_payment_v2_secret_refund_script_data(&TAKER_SECRET));
+        let left = assert_arms(&stack, &maker_payment_redeem(), &[false, false], false);
+        assert!(
+            left == [SIGNATURE.to_vec(), TAKER_SECRET.to_vec()],
+            "R14: the stack left after the OP_IFs is the signature and then the taker's secret"
+        );
+    }
+
+    /// The model itself: the outer `OP_IF` reads the last item, an `OP_IF` on an empty stack is an error.
+    #[test]
+    fn the_model_reads_the_last_item_for_the_outer_op_if() {
+        let redeem = funding_redeem();
+        assert_eq!(selected_arms(&[vec![1], vec![]], &redeem).unwrap().0, vec![false, true]);
+        assert_eq!(selected_arms(&[vec![], vec![1]], &redeem).unwrap().0, vec![true]);
+        assert_eq!(selected_arms(&[vec![7], vec![1]], &redeem).unwrap().2, vec![vec![7]]);
+        assert!(selected_arms(&[vec![]], &redeem).is_err());
     }
 }
 
@@ -17645,6 +18271,10 @@ mod saved_payment_tests;
 #[cfg(not(target_arch = "wasm32"))]
 #[path = "v2_saved_send_tests.rs"]
 mod v2_saved_send_tests;
+
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "taproot_send_tests.rs"]
+mod taproot_send_tests;
 
 // ------------------------------------------------------------------------------------------------------------
 // Confirmed outputs are spent first (CRD ch.38 R38.5B.4 step 3).

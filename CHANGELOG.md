@@ -38,6 +38,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   only a swap that ended at the deadline of its refund step is recovered; the new one says that only a swap that
   ended at the deadline of its refund step, or at the deadline of a chain read with its own funds on chain, is
   recovered. *A client that matches the old text must be updated before upgrading.* Detail: PR #726.
+- **A SegWit address of witness version 0 that is written with the Bech32m checksum is refused.** Such an address
+  was accepted before, on every UTXO coin with SegWit. `withdraw`, `validateaddress`, `convertaddress` and message
+  verification now refuse it and name the reason, as BIP-350 asks. A version-0 address written as BIP-173 says
+  carries the Bech32 checksum and is taken as before. *No step is needed; a client that passes such an address gets
+  an error now.* Detail: PR #790; CRD ch.38 R38.6.2a item 2.
 
 ### Added
 
@@ -73,6 +78,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   not counted. No request to a node changes. Details:
   [EVM nodes that can read the swap history](docs/NETWORK_CONFIG.md#evm-nodes-that-can-read-the-swap-history).
   Detail: PR #727; CRD ch.35, status note of 2026-12-26 after T35.67; ch.64, status note of 2026-12-26.
+
+#### UTXO coins and Electrum
+
+- **A withdraw can pay to a Taproot address, for a coin that opts in.** `withdraw` and `task::withdraw` of a UTXO
+  coin take a Taproot address (witness version 1, such as `bc1p…`) as the destination when the coin's entry in the
+  coins file has `segwit`, a `bech32_hrp` and the new key `taproot_send` set to `true`, and `validateaddress` then
+  answers that the address is valid. The key says that Taproot is active on the coin's chain. It is off by default,
+  so nothing changes for a coin until its entry sets it. Without the key the withdraw is refused and
+  `validateaddress` answers that the address is not valid, both with "Taproot addresses are not enabled for" and
+  the ticker. This is sending only: the node does not receive on a Taproot address or spend from one, and no swap
+  uses one. `convertaddress`, message verification, the watched address of the balance stream, QRC20 tokens, Qtum
+  delegation and a withdraw from a hardware wallet refuse a Taproot address by name. Witness versions 2 to 16 stay
+  refused. On a coin with a `bech32_hrp`, the transaction history now shows the address of a Taproot output.
+  Detail: PR #790; CRD ch.38 R38.6.2a; plan `taproot-withdraw`.
 
 ### Changed
 
@@ -188,11 +207,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   inputs and change in a smaller form; this matters for a node that runs many swaps, because the entries of swap
   sends stay until the coin is disabled. Which coins are offered for a spend, and when an entry expires, is
   unchanged. Detail: PR #728; CRD ch.38 R38.5B.10.
+- **`withdraw` and `validateaddress` say why a SegWit address is refused.** For a well-formed SegWit address that is
+  refused for its witness version, for the form of its checksum or for the length of a version-1 program, the
+  answer is "Invalid address:", the address and the reason, in place of "Invalid address:" and the address alone.
+  The text for a witness version from 2 to 16 no longer says that only version 0 is supported. The texts for every
+  other string that is not an address are unchanged. Detail: PR #790; CRD ch.38 R38.6.2a items 2 and 6.
 
 ### Fixed
 
 #### Swaps
 
+- **The taker's lock-time refund of its funding now uses the timelock branch.** In a version-two swap on UTXO coins,
+  the taker's refund of its funding by lock time now pushes the script data `[OP_1]`, which selects the timelock
+  branch of the funding script, as the lock-time refunds of the maker payment and of the taker payment already do.
+  Every version-two spend builder now takes its script data from one small function, and tests check the branch
+  each one selects in its script. Detail: PR #791; CRD ch.15, status note of 2026-12-30 after R18.
 - **`recover_funds_of_swap` recovers a version-two swap that ended at the deadline of a chain read outside its refund
   steps.** Four such endings were refused although funds were on chain, a known limitation of 0.6.0: the taker's
   search for the maker's claim of the taker payment, the taker's read of the maker payment's confirmation, the
@@ -254,6 +283,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   transparent side of the shielded coin, in the taker's wait for the claim, in every spend search including
   `recover_funds_of_swap`, in the agreement of chain reads, and for swap watchers. No transaction this node sends
   changes. Detail: PR #768; CRD ch.51, status note of 2026-12-30 at the end of §51.6E.
+- **A version-two swap reads a spend of its funding and of the taker payment as the script does.** Which branch
+  spent the taker's funding, and whether a spend of the taker payment is the taker's refund, was decided by fixed
+  places in the spending input, and a secret was looked for only in the first input and only in one push form. Now
+  the branch is read from the items that the script's branch tests read, by their value and in any push form, and
+  the secret is the push whose hash matches, in any input. A spend that reads as the refund with the secret but
+  carries no matching push is still read as that refund, without a secret. No transaction this node sends changes.
+  Detail: PR #783; CRD ch.15, status note of 2026-12-30 at the end of §15.5.
+- **The fee of a pending claim is raised more than once on a UTXO coin read through its own daemon.** On a coin with
+  `claim_replaceable`, a daemon answers the read of an earlier variant of the claim, which a replacement took out of
+  its memory pool, with its code for an unknown transaction and an HTTP error status. The node read that answer as
+  unreadable, so after the first raise no further replacement was sent and the claim was only broadcast again. The
+  answer now counts as "not held" in both forms, as the watcher already read it; any other error still sends nothing.
+  Electrum servers are not affected. No coin of the coins file sets `claim_replaceable` yet. Detail: PR #788; plan
+  `legacy-claim-finality-and-fee-raise` part 4.
 
 #### ARRR and other shielded coins
 
@@ -280,6 +323,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   Lightning crates under `mm2src/coins/`; the formatting checks now skip them too. The script fails when a package
   under a `*-patched/` directory is not listed or a listed package does not exist. Only CI and developer tooling
   changed. Detail: PR #722.
+- **Eleven EVM, TRON and SLP tests no longer depend on how fast a loaded host runs them.** A node check passes on
+  its first answer and sends its other question after that, so the test of the request counts now waits until the
+  node has received that question, and so do the tests of the question for the nonce kind. The two tests over a
+  local HTTP node that bring a node back after its hold now check it again when one check runs past its bound or
+  ends while the test looks. Stub nodes that answer late now answer when the test lets them, instead of after a
+  delay, and two TRON wait tests report the claim after the wait has read the payment instead of after a sleep. Two
+  SLP tests that check that a refusal does not quote a transaction now take the bytes the check received: a
+  transaction carries the second it was signed in as its lock time, so two signings can differ. What the tests
+  assert is unchanged; only test code changed. Detail: PR #787.
 
 ### Documentation
 
@@ -303,6 +355,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
   the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
   #771.
+- **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
+  read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
+  wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
+  wallet that this needs. Bitcoin Core 30.0 can no longer create or load a legacy wallet, so until descriptor wallets
+  are supported a native BTC node needs Bitcoin Core 29 or earlier. Detail: PR #788.
 
 ### Plans touched
 
@@ -428,6 +485,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   with segwit addresses included; no v2 swap with an EVM coin until new contracts, planned after 0.7.0; no v2 swap in
   the browser build or with a hardware wallet; a v2 swap without a trading fee is watched like any other. Decisions
   23 to 28. In PR #771.
+- [`taproot-withdraw`](docs/plans/taproot-withdraw.md) — new, planning: a withdraw to a Taproot address (send only),
+  with the address decoding of BIP-350, the coins-file key `taproot_send` by which a coin opts in, BTC first, the
+  tests, the lab row and the hardware wallet row. In PR #786. Step 2, the rule and the code of the send with its
+  tests, in PR #790; the "Out" list names the balance stream, QRC20 tokens and Qtum delegation.
+- [`native-daemon-descriptor-wallets`](docs/plans/native-daemon-descriptor-wallets.md) — new, planning, in PR #789: a
+  UTXO coin read through its own daemon works with a descriptor wallet, as Bitcoin Core 30.0 and later have no other,
+  and keeps the legacy wallet where a daemon has one. The node uses a watch-only wallet of its own, named from its id,
+  and an activation whose own address is not in the wallet fails with the import command (decisions 1 to 5, the
+  maintainer's decisions of 2026-12-30).
 
 ## [0.6.2-beta.1] — unreleased
 
