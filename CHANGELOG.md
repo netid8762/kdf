@@ -263,6 +263,26 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   seconds after that, so a lost first copy is followed by another within the maker's wait. The messages and the
   maker's repeats are unchanged. Detail: PR #802; plan `v2-swap-start-path` step 3; CRD ch.52, status note of
   2026-12-31 after R52.
+- **A version-two swap with KMD on netid 8762 pays the same dex fee as a legacy swap.** A version-two swap with KMD
+  on either side carried no dex fee on netid 8762. It now carries the dex fee of a legacy swap of the same pair: the
+  discounted KMD rate; with KMD as the taker coin part of it is burned above the minimum fee, as in a legacy swap.
+  One fee rule serves both versions, and a version-two swap starts only between two KDF Reloaded nodes. A taker whose
+  key is the network's waiver key still pays no dex fee, on both versions. Netid 6133 is unchanged. Detail: PR #807;
+  plan `v2-swap-start-path` section 3 item 11; CRD ch.16, status note of 2027-01-01 after R12B.
+- **A version-two taker pays the fee of the spend of its funding.** The spend that turns the taker funding into the
+  taker payment took its fee out of the funding, so the maker received that much less. The taker funding now holds a
+  premium on top of the volume and the dex fee, the taker's own fee of that spend and at least its node's minimum
+  relay fee for it, and the taker payment holds the volume and the dex fee exactly. A taker whose node does not give
+  that fee cannot start such a swap or place such an order. The maker checks that the premium is at least its node's
+  minimum relay fee for the spend and more than zero. It reads that fee again for up to 60 seconds while the read
+  cannot be made, asks another Electrum server after an error answer, and pays only within 150 seconds after the
+  funding arrived, which keeps it inside the taker's 180-second wait when the funding reaches the maker within 30
+  seconds of its send. A funding without a premium, from a node built before this change or from a swap resumed from
+  such a record, is refused before the maker pays, and the taker refunds it. The balance checks of `buy`, `sell` and
+  the swap start count the premium; `trade_preimage` lists it as the new member `fee_to_spend_taker_funding` and
+  counts it in `total_fees`; `my_swap_status`, `my_recent_swaps` and `active_swaps` show it. Legacy swaps are
+  unchanged. Detail: PR #811; plan `v2-swap-start-path` section 3 item 12; CRD ch.15, status note of 2027-01-01 after
+  R22; CRD ch.52, second status note of 2027-01-01 after R12 and status note of 2027-01-01 after R17.
 
 ### Fixed
 
@@ -332,6 +352,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   the volume but not the whole amount now ends at the estimate with `FailedToGetTakerPaymentFee`, not at the balance
   check with `BalanceCheckFailure`. Detail: PR #801; plan `v2-swap-start-path` step 2; CRD ch.52, second status
   note of 2026-12-31 after R12.
+- **A taker order of a version-two pair is checked with the send fee of its whole funding.** The balance check of
+  `buy` and `sell` and the preview of `trade_preimage` asked for the fee to send the taker volume alone. When this
+  node would put the version-two tag on the order, they now ask for the fee to send the volume and the dex fee
+  together, as the swap's first step does, and the preview reports the fee its check counts. A pair that runs the
+  legacy swap is unchanged. Detail: PR #805; plan `v2-swap-start-path` step 2; CRD ch.52, status note of
+  2027-01-01 after R12.
 - **A watcher that waits to refund still claims the maker payment when the maker's claim appears.** A watcher job
   that had decided to refund the taker payment waited for the taker coin to let the refund go and did not search the
   taker payment meanwhile. When the taker coin's chain stalled, the watcher did not see a maker's claim of the taker
@@ -343,6 +369,15 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   are cut at the deadlines. See [Swap watchers](docs/NETWORK_CONFIG.md#swap-watchers). Detail: PR #763; CRD ch.09
   §9.10B, status note of 2026-12-29 ("the wait for the refund to become possible keeps searching the taker
   payment").
+- **A watcher finds the maker's claim final after the maker raised its fee.** Since the fee of a pending claim is
+  raised, the maker's claim of the taker payment can be replaced by a variant with another transaction id. A watcher
+  job that waited for the taker's own claim, read the secret, or waited for the claim of the maker payment to become
+  final asked only for the finality of the claim it had first seen. After a fee raise that claim never answered
+  final: the job kept reading at the search interval until its end 30 days after the maker payment's lock time and
+  then ended with an error. No funds were at risk. Now these waits search the taker payment once per round while the
+  maker's claim is not known final, and use the claim found there: they ask its finality, send it again, and pass it
+  on. A claim that is not replaced is read as before. Detail: PR #809; CRD ch.09 §9.10B, status note of 2027-01-01
+  ("the finality of the maker's claim is read from the current spend of the taker payment").
 - **A node reads a spend of a UTXO swap payment as the script does.** Whether a found spend of a swap payment is a
   claim or a refund was decided by the item at one fixed place of the spending input, and a spend in another valid
   form was not recognized: a search reported an error for it, and a secret pushed in another form or at another
@@ -445,6 +480,20 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   for v1 and v2 swaps and their watchers, each with the place it was decided and the reason. Section 4.4 follows
   the scope of the v2 swap in 0.7.0: standard UTXO coins, experimental and opt-in. No code changed. Detail: PR
   #771.
+- **The watcher architecture document follows the swap changes merged up to 2027-01-01.**
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md) now describes as built: the reading of a spend by
+  the branch its script takes (PR #768, PR #783), the refund of a version-two funding by lock time on its own branch
+  (PR #791), the claim care of a party's own node until the chain decides (PR #782, PR #794), the replaceable
+  legacy claim next to the final claim that a taker prepares for a watcher (PR #793, PR #797), the refusal of a coin
+  signed by a hardware wallet (PR #775), and what is built of the version-two swap itself (section 8.2). A new
+  section 8.3 says what a party's own node does for its claim, and section 7.9 says which claim of the maker a
+  watcher job sends again when the maker replaces it. Section 4.3 names, as planned for 0.7.0, the amounts of the
+  three version-two outputs and what a watcher sees and checks of them. No code changed. Detail: PR #808.
+- **The watcher architecture document says which claim of the maker a v1 taker job works with.**
+  [`docs/WATCHER_ARCHITECTURE.md`](docs/WATCHER_ARCHITECTURE.md), section 7.9, now says that every wait of a v1
+  taker job works with the current claim of the taker payment, also after the maker raised the fee of that claim
+  (built in PR #809). Section 12 lists this as built, and the open point it named before is gone. No code changed.
+  Detail: PR #810.
 - **The network configuration says what a UTXO coin read through its own daemon needs.** The new section [A UTXO coin
   read through its own daemon](docs/NETWORK_CONFIG.md#a-utxo-coin-read-through-its-own-daemon) names the daemon's
   wallet with the node's address in it, the import of each swap payment's address with `importaddress`, and the legacy
@@ -554,7 +603,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   PR #771. Two steps added before step 2: the funding and the payment saved before their broadcast, in PR #773,
   and the check that they are seen on the network, in PR #781. The start reads end with their own reasons, in PR
   #800. The taker's send-fee estimate covers its whole funding, in PR #801. Step 3, the faster repeats, in PR
-  #802.
+  #802. The same estimate before the swap, in PR #805. Section 3 item 11: a version-two swap pays the dex fee of a
+  legacy swap, also with KMD on netid 8762, in PR #807. Section 3 item 12: the taker pays the spend of its funding,
+  in PR #811.
 - [`tendermint-activation-features`](docs/plans/tendermint-activation-features.md) — status note: item 6, the task
   form of `enable_tendermint_token`, is to be built in 0.7.0, mirroring `task::enable_erc20`; item 7, hardware
   signing, is parked until the Trezor firmware supports Cosmos; new section *Tendermint swaps on* (0.7.0), built on
@@ -584,7 +635,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   follow-ups: the end of the shorter pause, the back-off, and the unclear look from the refund deadline on. In PR
   #764. Step 5 names what a watcher checks on the chain before it sends a maker's claim again, and when the maker may
   publish that claim; Step 7 names the limits on a watcher's own contract call. In PR #769. A progress note: the
-  end of the shorter pause and the back-off are built; in PR #772.
+  end of the shorter pause and the back-off are built; in PR #772. Step 1 gets the fix of the finality of the
+  maker's claim after a fee raise; in PR #809.
 - [`v2-swap-watchers`](docs/plans/v2-swap-watchers.md) — admission of a v2 job gets bounds: a length bound on
   every field of the message, a bounded waiting room for a message whose output is not on the chain yet, the node's
   swap minimum as the least value of the output, and the kind of job as part of the job's key. A checked message notes

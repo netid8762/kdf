@@ -104,6 +104,24 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
     `2` only for such a request, and a taker that sent `2` does not connect a reservation with `2` without the key.
     The key is not a security boundary. The order messages gain no member, so item 9 stands. Built for standard
     UTXO coins in PR #758; an EVM coin declares the key with step 2.
+11. **One dex-fee rule for both versions** (decision of 2027-01-01). A version-two swap pays the dex fee of a
+    legacy swap of the same pair. The version-two no-fee ticker set of CRD ch.16 R12B, `KMD` on netid 8762 in the
+    reference, is empty on both netids, and its network accessor stays for a later network. The waiver key of R7
+    still gives no fee on both versions. No capability key changes, since no released version declares
+    `swap_v2_1`. Built in PR #807 (CRD ch.16, status note of 2027-01-01 after R12B).
+12. **The taker pays the spend of its funding** (decisions of 2027-01-01). The premium of item 4 is no longer zero:
+    the taker reads its own fee of the funding spend at its first state, under its own fee policy and at least its
+    node's minimum relay fee over the spend's 496 bytes (for a ZIP 317 coin, the conventional fee of the spend's
+    shape), and adds it to the funding. No message carries it. The maker checks that the funding holds the taker
+    payment (the volume and the dex fee) and a premium of at least its minimum, the node's minimum relay fee over the
+    spend's 496 bytes (for a ZIP 317 coin, the same fee as the taker's), and refuses a premium of zero. The funding
+    spend pays the taker payment exactly, and the taker checks that value exactly. The maker reads the relay fee
+    again every 5 seconds for up to 60 seconds after the funding arrived while the read cannot be made, asks another
+    connected Electrum server after an error answer, and refuses at once after a native daemon's error answer. It
+    pays only within 150 seconds after the arrival, which it records; a saved payment sent again is not bound by
+    that. The rule applies to resumed swaps too, with no branch for older records. The balance checks, the preview
+    and the status show the premium. Built in PR #811 (CRD ch.15, status note of 2027-01-01 after R22; CRD ch.52,
+    status notes of 2027-01-01 after R12 and R17).
 
 ## 4. Steps
 
@@ -147,6 +165,9 @@ In short, from ch.13 §13.7B and the ch.52 note after R5 (the rows `v2.6.0-beta`
    funding amount: the volume, the dex fee and the premium (CRD ch.52, second status note of 2026-12-31 after
    R12). It is tested for UTXO taker coins. Whether the estimate of an ERC20 taker coin includes an approve stays
    with this held step.
+   *Progress 2027-01-01:* the balance check of `buy` and `sell` and `trade_preimage` ask the same estimate before
+   the swap when this node would put the tag `2` on the order, in PR #805 (CRD ch.52, status note of 2027-01-01
+   after R12).
 3. **The faster repeats** of section 3 item 8.
    *Progress 2026-12-31:* built in PR #802, as section 3 item 8 states, for the two taker messages only; the
    180 seconds count from the first broadcast of each repeat (CRD ch.52, status note of 2026-12-31 after R52).
@@ -205,3 +226,22 @@ put no mark on the wire.
     items are done: the two sends saved before their broadcast, the check that the funding is on the chain, the
     start reads ending with their own reasons, the refusal of a coin whose swap transactions the node cannot sign
     by itself, and the readers of version-two spends.
+- 2027-01-01, maintainer:
+  - The version-two KMD exemption of CRD ch.16 R12B is dropped now: on netid 8762 a version-two swap with KMD pays
+    the same dex fee as a legacy swap (the discounted rate; with KMD as the taker coin part of it is burned, as in
+    a legacy swap). The hook for a no-fee ticker set stays. No new capability word.
+  - The version-two taker pays the fee of the spend of its funding, as a premium it picks itself; no message member
+    is added. The maker's minimum is its node's minimum relay fee for the spend, and only a premium of zero is
+    refused on top of that, so with a relay fee of zero any premium above zero passes. A ZIP 317 coin uses the
+    conventional fee of the spend's shape on both sides.
+  - The rule applies to every swap, resumed ones included. A record whose funding has no premium fails and is
+    refunded; there is no branch for the older rule and no marker.
+  - A relay-fee read that cannot be made is made again every 5 seconds for at most 60 seconds after the funding
+    arrived, logged as a warning only the first time. An Electrum server's error or unreadable answer moves the read
+    to another connected server in the same 60 seconds; the read refuses when no server gives a usable answer, or at
+    once with a single server. A native daemon's error answer refuses at once.
+  - The maker does not send its payment when more than 150 seconds have passed since the funding arrived; the arrival
+    time is kept in the swap's event, and a record without it is refused. A saved payment sent again is not bound by
+    this.
+  - After the review: the taker's premium is at least its own node's minimum relay fee for the spend, whether or not
+    the coin forces that fee, and a record without an arrival time is refused before the relay-fee read.
